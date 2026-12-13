@@ -77,6 +77,23 @@ chore/repo-bootstrap
 4. ensure tests pass
 5. open a pull request
 
+### Optional pre-commit checks
+
+Install the development tools in your active Python environment, then enable
+the local Git hook if you want checks before each commit:
+
+```bash
+python -m pip install -e ".[dev]"
+pre-commit install
+pre-commit run --all-files
+```
+
+The hooks run Ruff lint and format checks on staged Python files. The all-files
+command checks tracked Python files. They use the active environment's Python
+and Ruff, so keep that environment active when committing. Run `ruff format .`
+to apply formatting locally; use the testing commands below for type and
+behavior checks.
+
 ## Commit message policy
 
 This project uses Conventional Commits.
@@ -224,10 +241,74 @@ affected project area).
 
 ## Testing
 
-- add tests for new behavior
-- add regression tests for bug fixes
-- ensure the relevant test slice passes before opening a pull request
-- run `ruff check .` and `mypy src` for changes that affect source code or API
+Add tests for new behavior and regression tests for bug fixes. During iteration,
+run the affected files or marker slices; avoid repeating overlapping suites
+after the relevant checks pass.
+
+For tools matching CI, install the pinned build and development requirements in
+a fresh virtual environment, then install the project without resolving extra
+dependencies:
+
+```bash
+python -m pip install --require-hashes -r requirements/ci-build-tools.txt
+python -m pip install --require-hashes -r requirements/ci-dev-tools.txt
+python -m pip install --no-build-isolation --no-deps -e .
+python -m pip check
+```
+
+Before opening a pull request, run all required static checks and at least the
+required behavior slice:
+
+```bash
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy src
+python -m pytest -q -m "not multicast and not slow and not integration and not hypothesis" --timeout=60
+```
+
+For CI, release, lifecycle, or packaging changes, use the fuller local runtime
+checks:
+
+```bash
+python scripts/ci/assert_integration_semantic_shard.py
+python -m pytest -q -m "not multicast and not slow and not hypothesis" --cov=aionetx --cov-report=term-missing --cov-fail-under=85 --timeout=60
+python -m pytest -q -m "reliability_smoke and not hypothesis" --timeout=60
+```
+
+The coverage selection includes API symbol checks, behavior-critical tests,
+integration tests, and the integration smoke and semantic shards. The
+reliability selection adds the required slow checks and deterministic multicast
+startup contract. For focused iteration, select `behavior_critical`,
+`integration_smoke`, or `integration_semantic` with the exclusions used in
+[CI](.github/workflows/ci.yml), rather than rerunning each subset after the
+coverage selection.
+
+For packaging changes, also build and check artifact metadata:
+
+```bash
+python -m build --no-isolation
+python scripts/ci/check_distribution_artifacts.py "dist/*"
+```
+
+Verify wheel and sdist installs in separate clean environments using
+`scripts/ci/install_single_artifact.py`, then run
+`scripts/ci/installed_artifact_smoke.py`,
+`scripts/ci/installed_artifact_semantic_minisuite.py`, and `python -m pip check`.
+The [CI](.github/workflows/ci.yml) and [release](.github/workflows/release.yml)
+workflows contain the exact install commands.
+
+Workflow pin validation can run locally with `python scripts/ci/check_sha_pins.py`.
+It requires the GitHub CLI and `GH_TOKEN`; without the token it skips validation.
+Required CI supplies the token and treats validation failures as blocking.
+
+Local runs cover one Python version and operating system. Hosted CI also runs
+the supported Python matrix and Linux, macOS, and Windows packaging checks.
+Pull-request dependency review, CodeQL/security-alert gates, and DCO status
+checks are enforced through GitHub; local tests do not replace those results.
+Release checks additionally verify tag/provenance and publishing requirements.
+
+Hypothesis tests remain optional. With Hypothesis installed, run the dedicated
+selection with `python -m pytest -q -m hypothesis --timeout=60`.
 
 ## Documentation
 

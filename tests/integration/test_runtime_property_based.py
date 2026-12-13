@@ -4,6 +4,8 @@ Bounded property-style runtime tests for malformed-peer transport invariants.
 These tests are opt-in and require the ``dev-hypothesis`` extra.  They drive
 real TCP and UDP receive paths with generated raw byte payloads while keeping
 example counts and payload sizes small enough for the non-blocking CI lane.
+Like the settings property tests, they are excluded from required CI and
+release gates and selected by the ``hypothesis`` marker in that optional lane.
 """
 
 from __future__ import annotations

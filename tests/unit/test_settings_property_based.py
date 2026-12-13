@@ -11,7 +11,9 @@ These tests are OPT-IN.  They are skipped automatically when the
     pip install -e ".[dev-hypothesis]"
     pytest -m hypothesis
 
-They are intentionally excluded from the required CI gate.
+They are excluded from required CI and release gates. CI runs all tests marked
+``hypothesis`` in a dedicated non-blocking lane, including generated receive-path
+tests under the same policy.
 """
 
 from __future__ import annotations

@@ -117,7 +117,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run API symbol stability test
-        run: pytest tests/unit/test_api_symbol_sources.py -k "api_symbol" --tb=short -q
+        run: pytest tests/unit/test_api_symbol_sources.py -k "api_symbol" -m "not hypothesis" --tb=short -q
 
   ruff_checks:
     name: Release trust gate - Ruff
@@ -171,7 +171,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required behavior test slice
-        run: pytest -q -m "not multicast and not slow and not integration" --timeout=60
+        run: pytest -q -m "not multicast and not slow and not integration and not hypothesis" --timeout=60
 
   behavior_critical_tests:
     name: Release trust gate - adversarial lifecycle behavior_critical gate (${{ matrix.python-version }})
@@ -189,7 +189,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run behavior_critical adversarial lifecycle tests
-        run: pytest -m behavior_critical --tb=short -q --timeout=60
+        run: pytest -m "behavior_critical and not hypothesis" --tb=short -q --timeout=60
 
   # Tier: integration confidence
   integration_tests_supported_bounds:
@@ -208,7 +208,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run integration tests on supported bounds (exclude environment-sensitive multicast)
-        run: pytest -q -m "integration and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration and not multicast and not slow and not hypothesis" --timeout=60
 
   integration_smoke_tests_intermediate_versions:
     name: Release trust gate - integration smoke tests (${{ matrix.python-version }})
@@ -226,7 +226,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required integration smoke slice on intermediate supported versions
-        run: pytest -q -m "integration_smoke and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration_smoke and not multicast and not slow and not hypothesis" --timeout=60
 
   integration_semantic_tests_intermediate_versions:
     name: Release trust gate - integration semantic shard (${{ matrix.python-version }})
@@ -246,7 +246,7 @@ jobs:
       - name: Validate required integration semantic shard contract
         run: python scripts/ci/assert_integration_semantic_shard.py
       - name: Run required integration semantic shard on intermediate supported versions
-        run: pytest -q -m "integration_semantic and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration_semantic and not multicast and not slow and not hypothesis" --timeout=60
 
   # Tier: focused runtime reliability contracts
   reliability_smoke_tests:
@@ -262,7 +262,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required reliability smoke tests
-        run: pytest -q -m "reliability_smoke" --timeout=60
+        run: pytest -q -m "reliability_smoke and not hypothesis" --timeout=60
 
   multicast_contract_required:
     name: Release trust gate - deterministic multicast contract
@@ -277,7 +277,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required deterministic multicast contract
-        run: pytest -q tests/unit/test_asyncio_multicast_receiver_startup_cleanup.py::test_multicast_start_failure_cleans_dispatcher_and_state --timeout=60
+        run: pytest -q tests/unit/test_asyncio_multicast_receiver_startup_cleanup.py::test_multicast_start_failure_cleans_dispatcher_and_state -m "not hypothesis" --timeout=60
 
   # Tier: runtime trust aggregate gate
   required_suite_with_coverage:
@@ -293,7 +293,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required test suite with coverage
-        run: pytest -q -m "not multicast and not slow" --cov=aionetx --cov-report=term-missing --cov-fail-under=85 --timeout=60
+        run: pytest -q -m "not multicast and not slow and not hypothesis" --cov=aionetx --cov-report=term-missing --cov-fail-under=85 --timeout=60
 
   # Tier: reproducible build verification (release runs only)
   verify_reproducible_build:
@@ -479,7 +479,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
@@ -504,7 +504,7 @@ jobs:
       contents: read
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
@@ -533,13 +533,13 @@ jobs:
       url: https://pypi.org/project/aionetx/
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
 
       - name: Publish to PyPI via OIDC
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   publish_testpypi:
     name: Publish package to TestPyPI (OIDC trusted publishing)
@@ -555,13 +555,13 @@ jobs:
       url: https://test.pypi.org/project/aionetx/
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
 
       - name: Publish to TestPyPI via OIDC
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -575,19 +575,19 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
 
       - name: Download SBOM artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aionetx-sbom.spdx.json
           path: release-sbom
 
       - name: Create GitHub release and upload artifacts
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: |
             dist/*
@@ -604,13 +604,13 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
 
       - name: Create draft GitHub release with assets (dry run)
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: dry-run-${{ github.run_id }}
           target_commitish: ${{ github.sha }}
