@@ -4,6 +4,7 @@
 # Repository configuration
 !/.gitignore
 !/pyproject.toml
+!/.pre-commit-config.yaml
 !/.github/
 !/.github/**
 

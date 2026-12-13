@@ -13,7 +13,7 @@ permissions:
 jobs:
   # Calibration note:
   # - Required lanes are runtime trust, integration confidence, packaging/release,
-  #   static analysis, and pull-request dependency policy.
+  #   static analysis, workflow SHA-pin integrity, and pull-request dependency policy.
   # - Non-blocking lanes are docs/process hygiene, optional environment-sensitive checks, and observability-only reports.
   # Tier: packaging/release verification (installed-artifact portability and metadata)
   cross_platform_portability_smoke:
@@ -104,7 +104,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run API symbol stability test (merge-blocking gate)
-        run: pytest tests/unit/test_api_symbol_sources.py -k "api_symbol" --tb=short -q
+        run: pytest tests/unit/test_api_symbol_sources.py -k "api_symbol" -m "not hypothesis" --tb=short -q
 
   # Tier: static correctness checks
   ruff_checks:
@@ -172,7 +172,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required behavior test slice
-        run: pytest -q -m "not multicast and not slow and not integration" --timeout=60
+        run: pytest -q -m "not multicast and not slow and not integration and not hypothesis" --timeout=60
 
   # Tier: adversarial lifecycle gate
   behavior_critical_tests:
@@ -191,7 +191,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run behavior_critical adversarial lifecycle tests
-        run: pytest -m behavior_critical --tb=short -q --timeout=60
+        run: pytest -m "behavior_critical and not hypothesis" --tb=short -q --timeout=60
 
   # Tier: integration confidence
   integration_tests_supported_bounds:
@@ -210,7 +210,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run integration tests on supported bounds (exclude environment-sensitive multicast)
-        run: pytest -q -m "integration and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration and not multicast and not slow and not hypothesis" --timeout=60
 
   integration_smoke_tests_intermediate_versions:
     name: Required - integration confidence smoke (${{ matrix.python-version }})
@@ -228,7 +228,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required integration smoke slice on intermediate supported versions
-        run: pytest -q -m "integration_smoke and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration_smoke and not multicast and not slow and not hypothesis" --timeout=60
 
   integration_semantic_tests_intermediate_versions:
     name: Required - integration confidence semantic shard (${{ matrix.python-version }})
@@ -248,7 +248,7 @@ jobs:
       - name: Validate required integration semantic shard contract
         run: python scripts/ci/assert_integration_semantic_shard.py
       - name: Run required integration semantic shard on intermediate supported versions
-        run: pytest -q -m "integration_semantic and not multicast and not slow" --timeout=60
+        run: pytest -q -m "integration_semantic and not multicast and not slow and not hypothesis" --timeout=60
 
   # Tier: focused runtime reliability contracts
   reliability_smoke_tests:
@@ -264,7 +264,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required reliability smoke tests
-        run: pytest -q -m "reliability_smoke" --timeout=60
+        run: pytest -q -m "reliability_smoke and not hypothesis" --timeout=60
 
   multicast_contract_required:
     name: Required - runtime trust deterministic multicast contract
@@ -279,7 +279,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required deterministic multicast contract
-        run: pytest -q tests/unit/test_asyncio_multicast_receiver_startup_cleanup.py::test_multicast_start_failure_cleans_dispatcher_and_state --timeout=60
+        run: pytest -q tests/unit/test_asyncio_multicast_receiver_startup_cleanup.py::test_multicast_start_failure_cleans_dispatcher_and_state -m "not hypothesis" --timeout=60
 
   # Tier: release-confidence aggregate gate
   required_suite_with_coverage:
@@ -295,7 +295,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run required test suite with coverage
-        run: pytest -q -m "not multicast and not slow" --cov=aionetx --cov-report=term-missing --cov-fail-under=85 --timeout=60
+        run: pytest -q -m "not multicast and not slow and not hypothesis" --cov=aionetx --cov-report=term-missing --cov-fail-under=85 --timeout=60
 
   ci_profile_gate:
     name: Required - CI trust gate profile passed
@@ -306,6 +306,7 @@ jobs:
       - required_suite_with_coverage
       - build_install_verify
       - dependency_review
+      - validate_sha_pins
     steps:
       - name: Summarize required CI trust envelope
         shell: bash
@@ -314,6 +315,7 @@ jobs:
           REQUIRED_SUITE_RESULT: ${{ needs.required_suite_with_coverage.result }}
           BUILD_INSTALL_RESULT: ${{ needs.build_install_verify.result }}
           DEPENDENCY_REVIEW_RESULT: ${{ needs.dependency_review.result }}
+          SHA_PIN_RESULT: ${{ needs.validate_sha_pins.result }}
         run: |
           failed=0
 
@@ -330,6 +332,13 @@ jobs:
             echo "- build and install verification result: success"
           else
             echo "::error::Build and install verification result: $BUILD_INSTALL_RESULT"
+            failed=1
+          fi
+
+          if [ "$SHA_PIN_RESULT" = "success" ]; then
+            echo "- workflow SHA pin validation result: success"
+          else
+            echo "::error::Workflow SHA pin validation result: $SHA_PIN_RESULT"
             failed=1
           fi
 
@@ -352,19 +361,11 @@ jobs:
 
           exit "$failed"
 
-  # Tier: supply-chain integrity - SHA pin validation (non-blocking, scheduled + workflow changes)
+  # Tier: required supply-chain integrity on every configured CI trigger
   validate_sha_pins:
-    name: Non-blocking - validate workflow SHA pins match ref comments
+    name: Required - validate workflow SHA pins match ref comments
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
-    # Run on the weekly schedule, or whenever a workflow file is pushed/PR'd.
-    # GitHub Actions does not support path filters on `schedule`, so we guard
-    # per-push/PR runs with an `if` expression checking changed paths.
-    if: >-
-      github.event_name == 'schedule' ||
-      (github.event_name == 'push' && contains(toJSON(github.event.commits.*.modified), '.github/workflows/')) ||
-      github.event_name == 'pull_request'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -374,11 +375,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python scripts/ci/check_sha_pins.py
-      - name: Warn if SHA pin validation failed
-        if: failure()
-        run: |
-          echo "WARNING: One or more workflow SHA pins do not match their ref comments."
-          echo "Update the SHA in the uses: line to match the ref's current commit SHA."
 
   # Tier: reproducible build verification (weekly schedule only - not required on every PR)
   verify_reproducible_build:
@@ -512,11 +508,7 @@ jobs:
       - name: Install dependencies
         uses: ./.github/actions/install-dev-dependencies
       - name: Run property-based tests
-        run: |
-          pytest -q \
-            tests/unit/test_settings_property_based.py \
-            tests/integration/test_runtime_property_based.py \
-            --timeout=60
+        run: pytest -q -m hypothesis --timeout=60
       - name: Warn if property tests failed
         if: failure()
         run: |

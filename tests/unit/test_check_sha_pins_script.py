@@ -23,6 +23,7 @@ def _make_temp_repo(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     workflow_text: str,
+    workflow_name: str = "ci.yml",
 ) -> None:
     script_path = tmp_path / "scripts" / "ci" / "check_sha_pins.py"
     script_path.parent.mkdir(parents=True)
@@ -30,14 +31,15 @@ def _make_temp_repo(
 
     workflow_dir = tmp_path / ".github" / "workflows"
     workflow_dir.mkdir(parents=True)
-    (workflow_dir / "ci.yml").write_text(workflow_text, encoding="utf-8")
+    (workflow_dir / workflow_name).write_text(workflow_text, encoding="utf-8")
 
     monkeypatch.setitem(main.__globals__, "__file__", str(script_path))
 
 
 def _pinned_refs_from_workflows() -> dict[tuple[str, str, str], str]:
     pins: dict[tuple[str, str, str], str] = {}
-    for workflow_path in (PROJECT_ROOT / ".github" / "workflows").glob("*.yml"):
+    workflow_dir = PROJECT_ROOT / ".github" / "workflows"
+    for workflow_path in [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]:
         for line in workflow_path.read_text(encoding="utf-8").splitlines():
             match = PINNED_USES_RE.search(line)
             if match is None:
@@ -119,10 +121,12 @@ def test_current_release_publish_pins_are_validated(
     _assert_pin_ref_was_requested(requested_paths, pins, "pypa", "gh-action-pypi-publish")
 
 
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "added.yaml", "renamed.yaml"])
 def test_missing_ref_comment_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    workflow_name: str,
 ) -> None:
     _make_temp_repo(
         monkeypatch,
@@ -131,6 +135,7 @@ def test_missing_ref_comment_fails_closed(
         "  check:\n"
         "    steps:\n"
         "      - uses: example/action@1111111111111111111111111111111111111111\n",
+        workflow_name=workflow_name,
     )
     monkeypatch.setenv("GH_TOKEN", "fake-token")
 

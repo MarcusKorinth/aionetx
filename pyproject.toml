@@ -45,6 +45,7 @@ dev = [
     "coverage>=7.0",
     "ruff>=0.5",
     "mypy>=1.10",
+    "pre-commit>=4.0",
 ]
 dev-hypothesis = [
     "aionetx[dev]",
@@ -79,7 +80,7 @@ markers = [
     "multicast: marks environment-sensitive multicast tests",
     "slow: marks timing-sensitive or long-running tests",
     "reliability_smoke: marks deterministic reliability-sensitive smoke tests that are required in CI",
-    "hypothesis: marks property-based tests that require the hypothesis package (opt-in, not a required CI gate)",
+    "hypothesis: marks optional property-based tests (requires hypothesis; excluded from required CI and release gates)",
 ]
 
 [tool.ruff]

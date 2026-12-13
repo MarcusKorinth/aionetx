@@ -1,5 +1,5 @@
 """
-Validate that every SHA-pinned action in .github/workflows/*.yml matches its ref comment.
+Validate SHA-pinned actions in .github/workflows/*.yml and *.yaml against ref comments.
 
 For each line of the form:
     uses: owner/repo@<40-char-sha>  # vX.Y.Z
@@ -167,7 +167,7 @@ def main() -> int:
 
     repo_root = Path(__file__).parent.parent.parent
     workflow_dir = repo_root / ".github" / "workflows"
-    workflow_files = sorted(workflow_dir.glob("*.yml"))
+    workflow_files = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
 
     if not workflow_files:
         print(f"No workflow files found under {workflow_dir}", file=sys.stderr)

@@ -2,8 +2,11 @@
 Thanks for contributing to aionetx.
 
 Before opening the PR, please:
-  - Run `ruff check .` and `mypy src` locally.
-  - Run the relevant test slice (at minimum: `pytest -q -m "not multicast and not slow and not integration"`).
+  - Run `ruff check .`, `ruff format --check .`, and `mypy src` locally.
+  - Run the relevant test slice (at minimum: `pytest -q -m "not multicast and not slow and not integration and not hypothesis" --timeout=60`).
+  - Use the pinned tool setup in CONTRIBUTING.md to match CI. For CI, release,
+    lifecycle, or packaging changes, run its fuller local checks and report
+    any platform limits; hosted matrix and GitHub policy checks remain separate.
   - Update `CHANGELOG.md` under `[Unreleased]` if the change is user-visible.
   - If this changes a documented public contract, update `README.md` and the relevant docs in the same PR.
 
@@ -31,5 +34,6 @@ Keep the PR focused on one concern. Refactoring-only and behavior-change PRs are
 - [ ] `CHANGELOG.md` `[Unreleased]` section updated if the change is user-visible.
 - [ ] If this changes a documented public contract, the relevant docs/README sections were updated in the same PR.
 - [ ] `ruff check .` passes locally.
+- [ ] `ruff format --check .` passes locally.
 - [ ] `mypy src` passes locally.
 - [ ] Public API changes are reflected in `README.md` and `docs/architecture.md` where appropriate.

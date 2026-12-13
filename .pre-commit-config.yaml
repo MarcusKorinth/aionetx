@@ -1,0 +1,13 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff lint
+        entry: python -m ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+      - id: ruff-format-check
+        name: Ruff format check
+        entry: python -m ruff format --check --force-exclude
+        language: system
+        types_or: [python, pyi]
