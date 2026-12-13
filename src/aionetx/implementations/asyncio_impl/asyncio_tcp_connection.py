@@ -25,6 +25,7 @@ from aionetx.implementations.asyncio_impl._tcp_connection_helpers import (
 from aionetx.implementations.asyncio_impl.event_dispatcher import AsyncioEventDispatcher
 from aionetx.implementations.asyncio_impl.runtime_utils import WarningRateLimiter
 from aionetx.implementations.asyncio_impl.runtime_utils import (
+    await_coroutine_completion_preserving_cancellation,
     await_future_completion_preserving_cancellation,
     await_task_completion_preserving_cancellation,
 )
@@ -608,25 +609,9 @@ class AsyncioTcpConnection(ConnectionProtocol):
 
     async def _publish_deferred_close_after_opened_event_preserving_cancellation(self) -> bool:
         """Publish deferred close even if the opening task is cancelled at the barrier."""
-        publish_task = asyncio.create_task(self._publish_deferred_close_after_opened_event())
-        caller_cancelled = False
-        try:
-            while True:
-                try:
-                    result = await asyncio.shield(publish_task)
-                    break
-                except asyncio.CancelledError:
-                    caller_cancelled = True
-                    if publish_task.done():
-                        publish_task.result()
-                        break
-                    continue
-        finally:
-            if caller_cancelled and not publish_task.done():
-                _ = await asyncio.shield(publish_task)
-        if caller_cancelled:
-            raise asyncio.CancelledError
-        return result
+        return await await_coroutine_completion_preserving_cancellation(
+            self._publish_deferred_close_after_opened_event()
+        )
 
     async def _publish_deferred_close_after_opened_event(self) -> bool:
         """Publish a close event deferred until ConnectionOpenedEvent handling completed."""
