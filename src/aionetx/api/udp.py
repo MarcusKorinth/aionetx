@@ -96,7 +96,7 @@ class UdpSenderProtocol(ByteSenderProtocol, Protocol):
         raise NotImplementedError
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class UdpSenderSettings:
     """
     Configuration for sending generic UDP datagrams.
@@ -187,7 +187,7 @@ class UdpReceiverProtocol(ManagedTransportProtocol, Protocol):
         raise NotImplementedError
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class UdpReceiverSettings:
     """
     Configuration for receiving generic UDP datagrams.

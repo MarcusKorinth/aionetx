@@ -49,7 +49,7 @@ class HeartbeatResult:
             raise TypeError("HeartbeatResult.payload must be bytes-like.")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TcpHeartbeatSettings:
     """
     TCP heartbeat scheduling configuration.

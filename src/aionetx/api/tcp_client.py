@@ -27,7 +27,7 @@ from aionetx.api._validation import (
 )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TcpClientSettings:
     """
     Configuration for a TCP client connection.

@@ -30,7 +30,7 @@ def _validate_ipv4_address(*, field_name: str, value: str) -> ipaddress.IPv4Addr
         ) from error
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class MulticastReceiverSettings:
     """
     Configuration for receiving UDP multicast datagrams.

@@ -37,7 +37,7 @@ class EventHandlerFailurePolicy(str, Enum):
     RAISE_IN_INLINE_MODE = "raise_in_inline_mode"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class EventDeliverySettings:
     """
     Event delivery configuration for managed components.
