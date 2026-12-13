@@ -1,6 +1,7 @@
 # Breaking Changes Log
 
 - [Dispatcher worker failure](2026-12-13_dispatcher_worker_failure.md)
+- [UDP hostname resolution](2026-12-13_udp_hostname_resolution.md)
 
 This directory records compatibility notes for user-visible changes that affect
 supported upgrade paths between published versions.

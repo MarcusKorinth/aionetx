@@ -641,6 +641,15 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+UDP sender targets accept IPv4 addresses and names that resolve to IPv4.
+Hostname resolution is asynchronous and caches the most recently resolved
+host/port pair without expiry. Recreate the sender to refresh an unchanged
+hostname. See the [resolution migration note](docs/breaking_changes/2026-12-13_udp_hostname_resolution.md).
+
+Oversized receive datagrams may be truncated by the platform. If the socket
+reports a size error, the receiver emits `NetworkErrorEvent`, drops that
+datagram, and continues. See [platform notes](docs/platform_notes.md).
+
 ---
 
 ## Public API overview
@@ -724,7 +733,7 @@ Verification interpretation summary is provided here; architecture-level rationa
 
 aionetx runs on Linux, macOS, and Windows. Some runtime behavior differs per platform, and timing guarantees are explicitly best-effort. Before deploying to latency-sensitive or regulated contexts, review:
 
-- [`docs/platform_notes.md`](docs/platform_notes.md) - socket bind reuse/exclusivity semantics, multicast binding notes, and the UDP `sock_sendto()` / `sock_recvfrom()` fallback on Windows `ProactorEventLoop` (per-operation wake latency up to ~20 ms)
+- [`docs/platform_notes.md`](docs/platform_notes.md) - socket bind reuse/exclusivity semantics, multicast binding notes, and UDP polling fallback for loops without `sock_sendto()` / `sock_recvfrom()` (backoff capped at 20 ms per retry)
 - [`docs/timing_and_latency.md`](docs/timing_and_latency.md) - what aionetx does and does not guarantee about TCP send flushes, reconnect, heartbeat, and datagram timing; suitability and non-suitability guidance for regulated, safety-adjacent, and latency-sensitive contexts
 - [`docs/logging.md`](docs/logging.md) - logger hierarchy, structured context keys, warnings to alert on, and a minimal `dictConfig` snippet
 

@@ -43,18 +43,18 @@ hijacking while still allowing `TIME_WAIT` reuse.
 
 ---
 
-## Async UDP I/O on Windows (ProactorEventLoop)
+## Async UDP I/O and polling fallback
 
 aionetx's UDP receive and send paths prefer the event loop's
-`sock_recvfrom()` / `sock_sendto()` awaitables, which deliver non-blocking
-socket I/O integrated with the selector. These APIs are available on
-`asyncio.SelectorEventLoop` (the default on Linux and macOS). On Windows,
-supported Python versions default to `asyncio.ProactorEventLoop`, which
-does **not** expose `sock_recvfrom()` / `sock_sendto()`.
+`sock_recvfrom()` / `sock_sendto()` awaitables. Both built-in selector loops
+and the Windows `ProactorEventLoop` provide these APIs on Python 3.11 and
+newer, covering every supported Python version. The default Windows loop
+therefore uses native asynchronous datagram I/O. See the
+[Python 3.11 socket I/O reference](https://docs.python.org/3.11/library/asyncio-eventloop.html#working-with-socket-objects-directly).
 
 ### Fallback behaviour
 
-When the running loop does not expose these awaitables, aionetx falls back
+When a loop lacks these callable methods, aionetx falls back
 to calling `socket.recvfrom()` / `socket.sendto()` directly on the
 non-blocking socket and awaits `asyncio.sleep()` on each `BlockingIOError`
 with exponential backoff.
@@ -69,9 +69,9 @@ in `_asyncio_datagram_receiver_base.py` and `asyncio_udp_sender.py`):
 | Maximum delay    | **20 ms**   |
 | Growth           | Exponential (×2 per retry, capped at max) |
 
-On a busy socket the first retry is cheap; on an idle socket the cap means
-worst-case wake-up latency per operation approaches 20 ms — substantially
-higher than the sub-millisecond behaviour of a selector-integrated loop.
+Repeated polling retries increase the requested delay to 20 ms. Event-loop
+scheduling can add further delay. Built-in selector and proactor loops avoid
+this polling backoff by using their native datagram awaitables.
 
 ### How to detect fallback is active
 
@@ -88,22 +88,16 @@ Set the `aionetx.implementations.asyncio_impl` logger (or the project root
 logger) to at least `WARNING` to see these messages. See
 [`logging.md`](logging.md).
 
-### Mitigation
+### Loop selection
 
-If your application can tolerate the Selector loop's trade-offs (no overlapped
-file I/O, reduced subprocess support on Windows), set the Selector policy
-**before** creating your event loop:
+Use the platform default unless the application needs a particular loop
+implementation. Switching the Windows loop is unnecessary for these datagram
+APIs. If a custom loop triggers the fallback warning, check whether it provides
+`sock_recvfrom()` and `sock_sendto()` before choosing another implementation.
 
-```python
-import asyncio
-import sys
-
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-```
-
-With the Selector policy, `sock_recvfrom()` / `sock_sendto()` are available
-and aionetx will not use the polling fallback.
+Event-loop policies are deprecated from Python 3.14. For explicit loop
+selection, use `asyncio.Runner(loop_factory=...)` on supported Python versions.
+See the [Python policy reference](https://docs.python.org/3.14/library/asyncio-policy.html).
 
 ### Implications for timing-sensitive use cases
 
@@ -112,3 +106,23 @@ example hardware-in-the-loop setups, CAN/LIN bridging, or protocol
 simulators), profile on the exact platform and event-loop policy you will
 deploy. See [`timing_and_latency.md`](timing_and_latency.md) for the overall
 timing envelope aionetx targets and explicitly does not guarantee.
+
+## Oversized UDP and multicast datagrams
+
+`receive_buffer_size` limits the bytes returned by one receive operation. If a
+datagram exceeds that size, behavior depends on the socket and event loop:
+
+- On the Windows selector loop, and when native Windows `recvfrom()` is used
+  by the polling fallback, an oversized datagram raises `WSAEMSGSIZE` (10040).
+  aionetx drops that datagram, emits `NetworkErrorEvent`, and continues receiving
+  in `RUNNING`. Other socket receive failures still stop the receiver.
+- The Windows proactor loop and Unix selector loops can return a truncated
+  prefix instead. aionetx delivers that prefix in `BytesReceivedEvent`; the
+  receive API provides no truncation flag, so no size-error event is emitted.
+
+The remainder of an oversized UDP datagram is discarded and cannot be read in
+a later receive operation. See the
+[Windows `recvfrom()` contract](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-recvfrom).
+Applications that need complete datagrams should configure a buffer large
+enough for their largest expected datagram. The default 65535-byte buffer
+accommodates the maximum IPv4 UDP payload.

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import socket
 from logging import Logger, LoggerAdapter
 from typing import cast
@@ -46,6 +47,7 @@ from aionetx.implementations.asyncio_impl.runtime_utils import (
 )
 
 _recv_fallback_warning_limiter = WarningRateLimiter(interval_seconds=300.0)
+_WSAEMSGSIZE = 10040
 
 
 class _AsyncioDatagramReceiverBase:
@@ -177,7 +179,19 @@ class _AsyncioDatagramReceiverBase:
         loop = asyncio.get_running_loop()
         try:
             while self._running:
-                data, sender = await self._recv_nonblocking(loop, self._socket, receive_buffer_size)
+                try:
+                    data, sender = await self._recv_nonblocking(
+                        loop, self._socket, receive_buffer_size
+                    )
+                except OSError as error:
+                    if error.errno not in (errno.EMSGSIZE, _WSAEMSGSIZE) and (
+                        getattr(error, "winerror", None) != _WSAEMSGSIZE
+                    ):
+                        raise
+                    await self._event_dispatcher.emit(
+                        NetworkErrorEvent(resource_id=self._connection_id, error=error)
+                    )
+                    continue
                 remote_host = (
                     str(sender[0]) if isinstance(sender, tuple) and len(sender) >= 2 else None
                 )

@@ -55,6 +55,8 @@ class AsyncioUdpSender(UdpSenderProtocol):
             {"component": "udp_sender", "connection_id": self._connection_id},
         )
         self._sendto_fallback_warning_emitted = False
+        self._target_cache: tuple[tuple[str, int], tuple[str, int]] | None = None
+        self._target_resolution_lock = asyncio.Lock()
 
     @property
     def is_socket_initialized(self) -> bool:
@@ -92,6 +94,14 @@ class AsyncioUdpSender(UdpSenderProtocol):
         """
         Send one datagram to the configured default target or a per-call override.
 
+        Payload normalization snapshots mutable data before hostname resolution
+        or socket I/O and accepts non-contiguous memoryviews. The input buffer
+        can be reused after this call returns.
+
+        IPv4 addresses and ``<broadcast>`` are normalized without DNS. Hostnames
+        use asynchronous IPv4 resolution and a single cached target pair with
+        no expiry. Recreate the sender to refresh an unchanged hostname.
+
         Args:
             data: Datagram payload to send.
             host: Optional per-call target host override.
@@ -99,7 +109,8 @@ class AsyncioUdpSender(UdpSenderProtocol):
 
         Raises:
             UdpSenderStoppedError: If the sender has already been stopped.
-            UdpInvalidTargetError: If target host or port cannot be resolved.
+            UdpInvalidTargetError: If the target is invalid or cannot be resolved
+                to an IPv4 UDP address; the original resolution error is chained.
             TypeError: If ``data`` is not bytes-like.
         """
         self._assert_owner_loop()
@@ -125,8 +136,58 @@ class AsyncioUdpSender(UdpSenderProtocol):
             error_type=UdpInvalidTargetError,
         )
 
+        payload = bytes(data)
+        target = await self._resolve_target(target_host, target_port)
+        if self._closed:
+            raise UdpSenderStoppedError("UDP sender is stopped.")
         sock = self._ensure_socket()
-        await self._send_nonblocking(sock, bytes(data), (target_host, target_port))
+        await self._send_nonblocking(sock, payload, target)
+
+    async def _resolve_target(self, host: str, port: int) -> tuple[str, int]:
+        """Resolve one IPv4 target asynchronously and retain only the last target."""
+        target = (host, port)
+        cached = self._target_cache
+        if cached is not None and cached[0] == target:
+            return cached[1]
+        try:
+            address = (
+                "255.255.255.255"
+                if host == "<broadcast>"
+                else socket.inet_ntoa(socket.inet_aton(host))
+            )
+        except (OSError, ValueError, UnicodeError):
+            pass
+        else:
+            resolved = (address, port)
+            self._target_cache = (target, resolved)
+            return resolved
+
+        async with self._target_resolution_lock:
+            if self._closed:
+                raise UdpSenderStoppedError("UDP sender is stopped.")
+            cached = self._target_cache
+            if cached is not None and cached[0] == target:
+                return cached[1]
+            try:
+                addresses = await asyncio.get_running_loop().getaddrinfo(
+                    host,
+                    port,
+                    family=socket.AF_INET,
+                    type=socket.SOCK_DGRAM,
+                    proto=socket.IPPROTO_UDP,
+                )
+                if not addresses:
+                    raise socket.gaierror(socket.EAI_NONAME, "No IPv4 UDP address found.")
+            except (OSError, ValueError, UnicodeError) as error:
+                raise UdpInvalidTargetError(
+                    f"UDP target host {host!r} could not be resolved to an IPv4 UDP address."
+                ) from error
+            if self._closed:
+                raise UdpSenderStoppedError("UDP sender is stopped.")
+            sockaddr = addresses[0][4]
+            resolved = (str(sockaddr[0]), int(sockaddr[1]))
+            self._target_cache = (target, resolved)
+            return resolved
 
     async def stop(self) -> None:
         """Close the sender socket and make future ``send()`` calls fail."""
@@ -134,6 +195,7 @@ class AsyncioUdpSender(UdpSenderProtocol):
             return
         self._assert_owner_loop()
         self._closed = True
+        self._target_cache = None
         if self._socket is not None:
             self._socket.close()
             self._socket = None
@@ -220,10 +282,8 @@ class AsyncioUdpSender(UdpSenderProtocol):
             if _send_fallback_warning_limiter.should_log(limiter_key):
                 self._logger.warning(
                     "AsyncioUdpSender is using sendto() fallback polling because "
-                    "the event loop does not expose sock_sendto(). On Windows this "
-                    "typically means the ProactorEventLoop is active; see "
-                    "docs/platform_notes.md for latency implications and "
-                    "mitigation via SelectorEventLoop.",
+                    "the event loop does not expose sock_sendto(). See "
+                    "docs/platform_notes.md for latency implications.",
                 )
             self._sendto_fallback_warning_emitted = True
 

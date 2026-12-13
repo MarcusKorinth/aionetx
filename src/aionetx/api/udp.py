@@ -45,6 +45,18 @@ class UdpSenderProtocol(ByteSenderProtocol, Protocol):
         """
         Send raw bytes-like datagram data to a target host and port.
 
+        Payload data is normalized to an immutable snapshot before the first
+        I/O await, including hostname resolution. Non-contiguous memoryviews
+        are accepted. The caller may reuse its input buffer after return
+        without altering the accepted datagram.
+
+        Targets accept IPv4 addresses, names that resolve to IPv4, and the
+        ``<broadcast>`` alias. Hostname resolution is asynchronous. The sender
+        caches one successfully resolved host/port pair without expiry; a
+        different successfully resolved target replaces it. Recreate the sender
+        to refresh an unchanged hostname. The first IPv4 result is used without
+        address failover or retries.
+
         Args:
             data: Datagram payload to send.
             host: Optional per-call target host override.
@@ -52,8 +64,9 @@ class UdpSenderProtocol(ByteSenderProtocol, Protocol):
 
         Raises:
             TypeError: If ``data`` is not bytes-like.
-            UdpInvalidTargetError: If the resolved target host/port is missing
-                or invalid.
+            UdpInvalidTargetError: If the target host/port is missing, invalid,
+                or cannot be resolved to an IPv4 UDP address. Resolution errors
+                retain the original exception as their cause.
             UdpSenderStoppedError: If the sender has already been stopped.
             OSError: If the underlying UDP socket reports a send failure.
         """
@@ -94,6 +107,26 @@ class UdpSenderSettings:
 
     Partial explicit targets are supported. For example ``send(host="x")``
     uses ``port=default_port`` and vice versa.
+
+    Target hosts accept IPv4 addresses, IPv4-resolvable hostnames, and the
+    ``<broadcast>`` alias. Enable ``enable_broadcast`` when sending broadcasts.
+    Hostnames are resolved asynchronously on send. The sender caches only its
+    most recent successfully resolved host/port pair, with no expiry; a new
+    successful target resolution replaces it. Recreate the sender to refresh
+    an unchanged hostname. No automatic address failover or retries are used.
+
+    Attributes:
+        default_host: Optional default target host. Must be non-empty and
+            non-whitespace when set; defaults to ``None``. Resolution happens
+            during send, not during settings validation.
+        default_port: Optional default target port in ``1..65535``; defaults to
+            ``None``. Missing target values must be supplied by each send call.
+        local_host: Non-empty, non-whitespace local bind host for the IPv4
+            socket. Defaults to ``"0.0.0.0"`` for all local interfaces.
+        local_port: Local bind port in ``0..65535``. Defaults to ``0``, asking
+            the operating system to select an ephemeral port.
+        enable_broadcast: Boolean controlling ``SO_BROADCAST`` on the socket.
+            Defaults to ``False``; enable it to send broadcast datagrams.
     """
 
     default_host: str | None = None
@@ -156,7 +189,28 @@ class UdpReceiverProtocol(ManagedTransportProtocol, Protocol):
 
 @dataclass(frozen=True, slots=True)
 class UdpReceiverSettings:
-    """Configuration for receiving generic UDP datagrams."""
+    """
+    Configuration for receiving generic UDP datagrams.
+
+    ``receive_buffer_size`` limits bytes read from one datagram. An oversized
+    datagram may arrive truncated without an error, depending on the platform
+    and event loop. If the socket reports EMSGSIZE or Windows WSAEMSGSIZE, the
+    receiver drops that datagram, emits NetworkErrorEvent, and keeps receiving.
+    The discarded remainder cannot be recovered by a later receive call.
+
+    Attributes:
+        host: Non-empty, non-whitespace bind host for the IPv4 receive socket.
+            Use ``"0.0.0.0"`` to bind on all local interfaces.
+        port: Local receive port in ``1..65535``; required, with no default.
+        receive_buffer_size: Positive integer limiting bytes read per datagram,
+            not the operating system's socket receive queue. Defaults to 65535.
+            Oversized-datagram handling is described above.
+        enable_broadcast: Boolean controlling ``SO_BROADCAST`` on the receive
+            socket; defaults to ``False``.
+        event_delivery: Dispatch mode, buffering, and handler-failure policy
+            for receive and lifecycle events. Defaults to a fresh
+            ``EventDeliverySettings()``; its own validation rules apply.
+    """
 
     host: str
     port: int

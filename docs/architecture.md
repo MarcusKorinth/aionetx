@@ -229,6 +229,19 @@ Coverage is necessary but insufficient without behavioral confidence.
 
 Built-in heartbeat for UDP sender is intentionally out of current scope to avoid turning it into a managed runtime role.
 
+UDP target hostnames resolve asynchronously to the first IPv4 UDP result.
+Numeric addresses and `<broadcast>` bypass DNS. The sender retains one
+successful host/port resolution without expiry; another successful target
+replaces it. Recreating the sender refreshes an unchanged hostname. Resolution
+failures raise `UdpInvalidTargetError` with their cause; no address failover or
+automatic retry is performed.
+
+UDP and multicast receivers continue after socket size errors (`EMSGSIZE` or
+Windows `WSAEMSGSIZE`), reporting the discarded datagram through
+`NetworkErrorEvent`. Platforms may instead return a truncated prefix without a
+size error. Other receive failures retain their terminal behavior. See
+[platform notes](platform_notes.md) for the receive-buffer boundary.
+
 ## 11) Compatibility and change policy
 
 Compatibility-breaking redesign is allowed only when it materially improves
