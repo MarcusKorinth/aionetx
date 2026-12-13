@@ -40,7 +40,11 @@ class MulticastReceiverSettings:
         port: UDP port used for bind and group membership.
         bind_ip: Local bind address for the socket.
         interface_ip: Interface address used for multicast membership.
-        receive_buffer_size: Maximum bytes read from the socket per receive.
+        receive_buffer_size: Maximum bytes read from one datagram. Oversized
+            datagrams may arrive truncated without an error, depending on the
+            platform and event loop. If the socket reports EMSGSIZE or Windows
+            WSAEMSGSIZE, the datagram is dropped and NetworkErrorEvent is emitted;
+            reception continues. The discarded remainder cannot be recovered.
         event_delivery: Event dispatch configuration for emitted receive and
             lifecycle events.
     """

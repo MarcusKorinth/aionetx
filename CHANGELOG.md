@@ -9,7 +9,18 @@ All notable user-visible changes to `aionetx` are documented in this file.
 - `DispatcherRuntimeStats.worker_failed` reports background worker failure for
   the current dispatcher run.
 
+### Changed
+
+- Corrected Windows UDP guidance: built-in selector and proactor loops use
+  native datagram awaitables; polling applies to loops that lack those methods.
+
 ### Fixed
+
+- UDP senders now resolve hostname targets asynchronously to IPv4 and cache
+  the last resolved target, avoiding blocking lookups and Windows send errors.
+  See the [UDP hostname migration note](docs/breaking_changes/2026-12-13_udp_hostname_resolution.md).
+- UDP and multicast receivers now report oversized-datagram receive errors
+  without stopping, so later datagrams can still be received.
 
 - Dispatcher worker failures are now retrieved and logged. Normal background
   emissions fail explicitly until restart, and queued or blocked callers are
