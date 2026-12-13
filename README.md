@@ -224,6 +224,8 @@ if __name__ == "__main__":
 ```
 
 `wait_until_connected()` is timeout-aware and unblocks deterministically if the client stops before becoming ready.
+Call `start()` before waiting for readiness; a never-started TCP client or
+server raises `ConnectionError` from its readiness waiter.
 
 ---
 
@@ -447,6 +449,8 @@ Dispatcher phase behavior in `BACKGROUND` mode is explicit:
 
 - before the dispatcher worker starts, emission falls back to inline delivery
 - during steady state, events are delivered by the background worker task
+- if the worker fails, the failure is logged and later background emissions
+  raise `RuntimeError` with the original failure as their cause
 - after dispatcher stop begins, newly emitted events are intentionally dropped to guarantee deterministic shutdown completion
 
 This shutdown-phase drop behavior is a documented exception to steady-state
@@ -476,6 +480,15 @@ For lifecycle/cancellation/shutdown contract details, see `docs/architecture.md`
 TCP `ConnectionProtocol.send()` writes bytes and waits for the underlying `asyncio.StreamWriter.drain()` to complete. TCP client and server connections limit that drain wait by default with `connection_send_timeout_seconds=30.0`.
 
 Set `connection_send_timeout_seconds=None` only when you intentionally want OS/backpressure-controlled sends that may wait indefinitely behind a slow or non-reading peer. When the configured timeout expires, direct `send()` raises `asyncio.TimeoutError`; managed heartbeat sends emit `NetworkErrorEvent` and stop the heartbeat sender, while server broadcast closes the failed recipient connection.
+
+The timeout bounds the drain wait, rather than the number of buffered bytes.
+A timed-out payload may remain in asyncio or OS buffers and arrive later.
+Direct `send()` leaves the connection open and emits no error event for this
+exception. Stop sending after a timeout and close the connection before
+deciding whether to reconnect or retry. Repeated timed-out sends can grow the
+write buffer; retrying the same payload can duplicate bytes. Graceful close can
+still flush queued bytes. It prevents new sends but cannot establish whether
+earlier bytes reached the peer.
 
 For TCP servers, `broadcast_send_timeout_seconds` is an outer per-recipient broadcast wrapper. Setting it to `None` disables only that broadcast wrapper; accepted connections can still time out via `connection_send_timeout_seconds`.
 

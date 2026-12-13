@@ -31,7 +31,12 @@ from aionetx.api.event_delivery_settings import (
     EventHandlerFailurePolicy,
 )
 from aionetx.implementations.asyncio_impl.asyncio_tcp_connection import AsyncioTcpConnection
+from aionetx.implementations.asyncio_impl._tcp_connection_helpers import (
+    await_read_task_shutdown,
+    await_writer_shutdown,
+)
 from aionetx.implementations.asyncio_impl.event_dispatcher import AsyncioEventDispatcher
+from aionetx.implementations.asyncio_impl.runtime_utils import WarningRateLimiter
 from tests.helpers import assert_awaitable_cancelled
 from tests.helpers import wait_for_condition
 
@@ -82,6 +87,137 @@ class _DummyWriter:
 
 
 # Startup, receive ordering, and basic send behavior.
+@pytest.mark.asyncio
+async def test_tcp_connection_dropped_close_publication_can_be_retried(
+    recording_event_handler,
+) -> None:
+    dispatcher = make_dispatcher(recording_event_handler)
+    connection = AsyncioTcpConnection(
+        "client:dropped-close",
+        ConnectionRole.CLIENT,
+        asyncio.StreamReader(),
+        _DummyWriter(),  # type: ignore[arg-type]
+        dispatcher,
+        4096,
+    )
+    await dispatcher.start()
+    await dispatcher.stop()
+
+    with pytest.raises(RuntimeError, match="dispatcher stopped"):
+        await connection.close()
+    assert not connection._closed_event_published
+    assert recording_event_handler.closed_events == []
+
+    await dispatcher.start()
+    try:
+        await connection.close()
+        await connection.close()
+        assert connection._closed_event_published
+        assert len(recording_event_handler.closed_events) == 1
+        assert recording_event_handler.closed_events[0].previous_state == ConnectionState.CREATED
+    finally:
+        await dispatcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_tcp_connection_close_rejected_while_waiting_for_queue_space_can_be_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocker_started = asyncio.Event()
+    release_blocker = asyncio.Event()
+    close_enqueue_started = asyncio.Event()
+    closed_events: list[ConnectionClosedEvent] = []
+
+    class Handler:
+        async def on_event(self, event) -> None:
+            if isinstance(event, BytesReceivedEvent) and event.resource_id == "blocker":
+                blocker_started.set()
+                await release_blocker.wait()
+            elif isinstance(event, ConnectionClosedEvent):
+                closed_events.append(event)
+
+    dispatcher = AsyncioEventDispatcher(
+        event_handler=Handler(),
+        delivery=EventDeliverySettings(max_pending_events=1),
+        logger=logging.getLogger("test"),
+    )
+    enqueue = dispatcher._enqueue
+
+    async def track_close_enqueue(queued_event):
+        if isinstance(queued_event.event, ConnectionClosedEvent):
+            close_enqueue_started.set()
+        return await enqueue(queued_event)
+
+    monkeypatch.setattr(dispatcher, "_enqueue", track_close_enqueue)
+    connection = AsyncioTcpConnection(
+        "client:close-queue-rejection",
+        ConnectionRole.CLIENT,
+        asyncio.StreamReader(),
+        _DummyWriter(),  # type: ignore[arg-type]
+        dispatcher,
+        4096,
+    )
+    await dispatcher.start()
+    try:
+        await dispatcher.emit(BytesReceivedEvent(resource_id="blocker", data=b""))
+        await asyncio.wait_for(blocker_started.wait(), timeout=1.0)
+        await dispatcher.emit(BytesReceivedEvent(resource_id="queued", data=b""))
+        close_task = asyncio.create_task(connection.close())
+        await asyncio.wait_for(close_enqueue_started.wait(), timeout=1.0)
+        await dispatcher.stop_from_handler_origin()
+        with pytest.raises(RuntimeError, match="dispatcher stopped"):
+            await asyncio.wait_for(close_task, timeout=1.0)
+        assert not connection._closed_event_published
+        assert closed_events == []
+    finally:
+        release_blocker.set()
+        await dispatcher.stop()
+
+    await dispatcher.start()
+    try:
+        await connection.close()
+        await dispatcher.stop()
+        assert len(closed_events) == 1
+    finally:
+        await dispatcher.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch_mode", [EventDispatchMode.INLINE, EventDispatchMode.BACKGROUND])
+async def test_tcp_connection_close_handler_can_await_close(
+    dispatch_mode: EventDispatchMode,
+) -> None:
+    closed_events: list[ConnectionClosedEvent] = []
+
+    class Handler:
+        async def on_event(self, event) -> None:
+            if isinstance(event, ConnectionClosedEvent):
+                closed_events.append(event)
+                await connection.close()
+
+    dispatcher = AsyncioEventDispatcher(
+        event_handler=Handler(),
+        delivery=EventDeliverySettings(dispatch_mode=dispatch_mode),
+        logger=logging.getLogger("test"),
+    )
+    connection = AsyncioTcpConnection(
+        "client:close-handler-reentry",
+        ConnectionRole.CLIENT,
+        asyncio.StreamReader(),
+        _DummyWriter(),  # type: ignore[arg-type]
+        dispatcher,
+        4096,
+    )
+    await dispatcher.start()
+    try:
+        await asyncio.wait_for(connection.close(), timeout=1.0)
+        await dispatcher.stop()
+        assert len(closed_events) == 1
+        assert connection._closed_event_published
+    finally:
+        await dispatcher.stop()
+
+
 @pytest.mark.asyncio
 async def test_tcp_connection_receives_and_closes(recording_event_handler) -> None:
     received_data: list[bytes] = []
@@ -1845,6 +1981,61 @@ async def test_tcp_connection_send_times_out_when_writer_drain_stalls(
 
 
 @pytest.mark.asyncio
+@pytest.mark.behavior_critical
+async def test_repeated_send_timeouts_leave_payloads_queued_for_later_delivery(
+    recording_event_handler,
+) -> None:
+    class BufferedWriter(_DummyWriter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending: list[bytes] = []
+            self.delivered: list[bytes] = []
+            self.release_drain = asyncio.Event()
+
+        def write(self, data: bytes) -> None:
+            self.pending.append(data)
+
+        async def drain(self) -> None:
+            await self.release_drain.wait()
+            self.delivered.extend(self.pending)
+            self.pending.clear()
+
+        def close(self) -> None:
+            self.closed = True
+
+    dispatcher = make_dispatcher(recording_event_handler)
+    writer = BufferedWriter()
+    connection = AsyncioTcpConnection(
+        "client:repeated-send-timeouts",
+        ConnectionRole.CLIENT,
+        asyncio.StreamReader(),
+        writer,
+        dispatcher,
+        1024,
+        send_timeout_seconds=0.01,
+    )
+    await dispatcher.start()
+    await connection.start()
+    try:
+        for _ in range(3):
+            with pytest.raises(asyncio.TimeoutError):
+                await connection.send(b"retry")
+        assert writer.pending == [b"retry"] * 3
+        assert writer.delivered == []
+        assert connection.state == ConnectionState.CONNECTED
+        assert not writer.closed
+        assert recording_event_handler.error_events == []
+
+        writer.release_drain.set()
+        await connection.send(b"later")
+        assert writer.delivered == [b"retry", b"retry", b"retry", b"later"]
+        assert writer.pending == []
+    finally:
+        await connection.close()
+        await dispatcher.stop()
+
+
+@pytest.mark.asyncio
 async def test_tcp_connection_cancelled_send_while_drain_blocked_stays_closeable(
     recording_event_handler,
 ) -> None:
@@ -2712,6 +2903,47 @@ async def test_tcp_connection_invariant_close_return_is_callback_silent(
 
 # Teardown logging for unexpected close-path failures.
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [ConnectionResetError, OSError])
+async def test_socket_teardown_errors_log_rate_limited_warnings_without_tracebacks(
+    error_type, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("test.tcp-socket-teardown")
+    limiter = WarningRateLimiter(interval_seconds=30.0)
+
+    async def failing_read_task():
+        raise error_type("socket teardown failed")
+
+    class Writer:
+        async def wait_closed(self):
+            raise error_type("socket teardown failed")
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        for connection_id in ("peer-a", "peer-a", "peer-b"):
+            await await_read_task_shutdown(
+                connection_id=connection_id,
+                read_task=asyncio.create_task(failing_read_task()),
+                logger=logger,
+                warning_limiter=limiter,
+                timeout_seconds=1.0,
+            )
+            await await_writer_shutdown(
+                connection_id=connection_id,
+                writer=Writer(),
+                logger=logger,
+                warning_limiter=limiter,
+                timeout_seconds=1.0,
+            )
+
+    records = [record for record in caplog.records if record.name == logger.name]
+    assert len(records) == 4
+    assert all(record.levelno == logging.WARNING for record in records)
+    assert all(record.exc_info is None for record in records)
+    assert all("socket teardown failed" in record.getMessage() for record in records)
+    assert sum("read task" in record.getMessage() for record in records) == 2
+    assert sum("writer.wait_closed()" in record.getMessage() for record in records) == 2
+
+
+@pytest.mark.asyncio
 async def test_tcp_connection_close_logs_unexpected_read_task_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -2764,6 +2996,7 @@ async def test_tcp_connection_close_logs_unexpected_read_task_error(
 
     assert connection.state == ConnectionState.CLOSED
     assert "Unexpected error while awaiting read task during close." in caplog.text
+    assert any(record.levelno == logging.ERROR and record.exc_info for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -2814,6 +3047,7 @@ async def test_tcp_connection_close_logs_unexpected_wait_closed_error(
 
     assert connection.state == ConnectionState.CLOSED
     assert "Unexpected error while awaiting writer.wait_closed() during close." in caplog.text
+    assert any(record.levelno == logging.ERROR and record.exc_info for record in caplog.records)
 
 
 class _FakeWriter:

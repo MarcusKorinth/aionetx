@@ -45,6 +45,9 @@ async def await_read_task_shutdown(
                 "Timed out waiting for read task shutdown during close after %.2fs.",
                 timeout_seconds,
             )
+    except OSError as error:
+        if warning_limiter.should_log(f"tcp-connection-read-task-socket-error:{connection_id}"):
+            logger.warning("Socket error while awaiting read task during close: %s", error)
     except Exception:
         logger.exception("Unexpected error while awaiting read task during close.")
 
@@ -76,6 +79,11 @@ async def await_writer_shutdown(
             logger.warning(
                 "Timed out waiting for writer.wait_closed() during close after %.2fs.",
                 timeout_seconds,
+            )
+    except OSError as error:
+        if warning_limiter.should_log(f"tcp-connection-wait-closed-socket-error:{connection_id}"):
+            logger.warning(
+                "Socket error while awaiting writer.wait_closed() during close: %s", error
             )
     except Exception:
         logger.exception("Unexpected error while awaiting writer.wait_closed() during close.")

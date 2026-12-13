@@ -21,7 +21,7 @@ from aionetx.api.component_lifecycle_state import ComponentLifecycleState
 from aionetx.api.bytes_received_event import BytesReceivedEvent
 from aionetx.api.connection_events import ConnectionClosedEvent, ConnectionRejectedEvent
 from aionetx.api.heartbeat import TcpHeartbeatSettings
-from aionetx.api.errors import HeartbeatConfigurationError
+from aionetx.api.errors import HeartbeatConfigurationError, NetworkRuntimeError
 from aionetx.api.heartbeat import HeartbeatRequest
 from aionetx.api.heartbeat import HeartbeatResult
 from aionetx.api.connection_metadata import ConnectionMetadata
@@ -83,6 +83,27 @@ class _FailingConnection(_GoodConnection):
 
     async def send(self, data: bytes) -> None:
         raise RuntimeError(f"send-failed:{self.connection_id}")
+
+
+@pytest.mark.parametrize("data", [None, "text", 3, True, [1, 2]])
+@pytest.mark.parametrize("has_connections", [False, True])
+async def test_server_broadcast_rejects_invalid_payload_before_touching_connections(
+    recording_event_handler, data, has_connections
+) -> None:
+    server = AsyncioTcpServer(
+        TcpServerSettings(host="127.0.0.1", port=12345, max_connections=4),
+        recording_event_handler,
+    )
+    connection = _GoodConnection("broadcast-recipient")
+    if has_connections:
+        server._connections[connection.connection_id] = connection
+
+    with pytest.raises(TypeError, match="bytes-like"):
+        await server.broadcast(data)
+
+    assert connection.sent == []
+    assert connection.state == ConnectionState.CONNECTED
+    assert recording_event_handler.events == []
 
 
 class _FailingTrackedConnection(_FailingConnection):
@@ -435,6 +456,96 @@ async def test_server_start_raises_when_heartbeat_enabled_without_provider(
 
 
 # Lifecycle coordination for start/stop idempotency.
+@pytest.mark.asyncio
+async def test_server_stop_planner_does_not_join_its_own_waiter(recording_event_handler) -> None:
+    server = AsyncioTcpServer(
+        TcpServerSettings(host="127.0.0.1", port=12348, max_connections=4), recording_event_handler
+    )
+    server._lifecycle_state = ComponentLifecycleState.RUNNING
+
+    first_plan = await server._plan_stop()
+    try:
+        reentrant_plan = await server._plan_stop()
+
+        assert first_plan.owns_stop
+        assert not reentrant_plan.owns_stop
+        assert reentrant_plan.stop_waiter is None
+        assert server._stop_waiter is first_plan.stop_waiter
+        with pytest.raises(NetworkRuntimeError, match="active shutdown path"):
+            await server.start()
+    finally:
+        if first_plan.stop_waiter is not None:
+            first_plan.stop_waiter.set_result(None)
+        server._stop_waiter = None
+        server._stop_owner_task = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previously_running", [False, True])
+async def test_fully_stopped_server_does_not_plan_another_teardown(
+    recording_event_handler, monkeypatch: pytest.MonkeyPatch, previously_running: bool
+) -> None:
+    server = AsyncioTcpServer(
+        TcpServerSettings(host="127.0.0.1", port=12348, max_connections=4), recording_event_handler
+    )
+    if previously_running:
+        server._lifecycle_state = ComponentLifecycleState.RUNNING
+        await server._event_dispatcher.start()
+        await server.stop()
+    events_before = tuple(recording_event_handler.events)
+
+    async def unexpected_teardown(**_kwargs) -> None:
+        raise AssertionError("fully stopped server planned another teardown")
+
+    monkeypatch.setattr(server, "_execute_owned_stop", unexpected_teardown)
+
+    await server.stop()
+
+    assert server._stop_waiter is None
+    assert server._stop_owner_task is None
+    assert tuple(recording_event_handler.events) == events_before
+
+
+@pytest.mark.asyncio
+async def test_stopped_server_still_stops_a_live_dispatcher(recording_event_handler) -> None:
+    server = AsyncioTcpServer(
+        TcpServerSettings(host="127.0.0.1", port=12348, max_connections=4), recording_event_handler
+    )
+    await server._event_dispatcher.start()
+
+    try:
+        await server.stop()
+
+        assert not server._event_dispatcher.is_running
+        assert recording_event_handler.lifecycle_events == []
+        assert server._stop_waiter is None
+        assert server._stop_owner_task is None
+    finally:
+        await server._event_dispatcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_server_stop_retry_from_stopping_reaches_stopped(recording_event_handler) -> None:
+    server = AsyncioTcpServer(
+        TcpServerSettings(host="127.0.0.1", port=12348, max_connections=4), recording_event_handler
+    )
+    server._lifecycle_state = ComponentLifecycleState.STOPPING
+    await server._event_dispatcher.start()
+
+    try:
+        await server.stop()
+
+        assert server.lifecycle_state == ComponentLifecycleState.STOPPED
+        assert not server._event_dispatcher.is_running
+        assert [event.current for event in recording_event_handler.lifecycle_events] == [
+            ComponentLifecycleState.STOPPED
+        ]
+        assert server._stop_waiter is None
+        assert server._stop_owner_task is None
+    finally:
+        await server._event_dispatcher.stop()
+
+
 @pytest.mark.asyncio
 async def test_server_concurrent_start_and_stop_are_safe(recording_event_handler) -> None:
     server = AsyncioTcpServer(
@@ -1109,28 +1220,70 @@ async def test_server_start_cancellation_finishes_dispatcher_stop_when_cancelled
 
 
 # Wait helpers and bootstrap state reporting.
+class _HoldStartingHandler:
+    def __init__(self, recorder):
+        self.recorder = recorder
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def on_event(self, event):
+        await self.recorder.on_event(event)
+        if (
+            isinstance(event, ComponentLifecycleChangedEvent)
+            and event.current == ComponentLifecycleState.STARTING
+        ):
+            self.entered.set()
+            await self.release.wait()
+
+
 @pytest.mark.asyncio
 async def test_server_wait_until_running_succeeds(recording_event_handler) -> None:
+    handler = _HoldStartingHandler(recording_event_handler)
     server = AsyncioTcpServer(
         settings=TcpServerSettings(host="127.0.0.1", port=_unused_tcp_port(), max_connections=64),
-        event_handler=recording_event_handler,
+        event_handler=handler,
     )
     start_task = asyncio.create_task(server.start())
-    await asyncio.wait_for(server.wait_until_running(timeout_seconds=1.0), timeout=1.0)
-    _ = await start_task
-    assert server.lifecycle_state == ComponentLifecycleState.RUNNING
-    await server.stop()
+    waiting = asyncio.Event()
+    waiter = None
+    try:
+        await asyncio.wait_for(handler.entered.wait(), timeout=1.0)
+
+        async def wait_for_running():
+            waiting.set()
+            await server.wait_until_running(timeout_seconds=1.0)
+
+        waiter = asyncio.create_task(wait_for_running())
+        await asyncio.wait_for(waiting.wait(), timeout=1.0)
+        assert not waiter.done()
+        handler.release.set()
+        await asyncio.wait_for(asyncio.gather(start_task, waiter), timeout=1.0)
+        assert server.lifecycle_state == ComponentLifecycleState.RUNNING
+    finally:
+        handler.release.set()
+        await asyncio.gather(
+            start_task, *(task for task in (waiter,) if task), return_exceptions=True
+        )
+        await server.stop()
 
 
 @pytest.mark.asyncio
 async def test_server_wait_until_running_times_out(recording_event_handler) -> None:
+    handler = _HoldStartingHandler(recording_event_handler)
     server = AsyncioTcpServer(
         settings=TcpServerSettings(host="127.0.0.1", port=_unused_tcp_port(), max_connections=64),
-        event_handler=recording_event_handler,
+        event_handler=handler,
     )
-
-    with pytest.raises(asyncio.TimeoutError):
-        await server.wait_until_running(timeout_seconds=0.01, poll_interval_seconds=0.005)
+    start_task = asyncio.create_task(server.start())
+    try:
+        await asyncio.wait_for(handler.entered.wait(), timeout=1.0)
+        with pytest.raises(asyncio.TimeoutError):
+            await server.wait_until_running(timeout_seconds=0.01, poll_interval_seconds=0.005)
+        assert server.lifecycle_state == ComponentLifecycleState.STARTING
+    finally:
+        handler.release.set()
+        await start_task
+        await server.stop()
 
 
 @pytest.mark.asyncio

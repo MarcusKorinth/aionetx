@@ -150,8 +150,9 @@ class TcpServerProtocol(ManagedTransportProtocol, Protocol):
         Wait until server lifecycle reaches RUNNING.
 
         Raises:
-            ConnectionError: If the server is started and then returns to
+            ConnectionError: If the server has never been started or returns to
                 STOPPED before reaching RUNNING.
+            ValueError: If ``poll_interval_seconds`` is less than or equal to zero.
             asyncio.TimeoutError: When ``timeout_seconds`` is provided and
                 timeout expires.
         """
@@ -165,6 +166,11 @@ class TcpServerProtocol(ManagedTransportProtocol, Protocol):
         serialize all peers behind it. Per-connection failures remain
         observable through events and may still cause this call to raise after
         best-effort delivery/cleanup.
+
+        Raises:
+            TypeError: If ``data`` is not bytes, bytearray, or memoryview.
+                Validation runs before any connection is sent to, including
+                when the connection snapshot is empty.
         """
         raise NotImplementedError
 

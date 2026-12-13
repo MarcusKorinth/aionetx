@@ -369,8 +369,11 @@ async def test_multicast_receive_loop_runtime_failure_emits_error_and_stops(
         event_handler=awaitable_recording_event_handler,
     )
     await receiver.start()
+    receive_task = receiver._task
+    assert receive_task is not None
     await asyncio.wait_for(awaitable_recording_event_handler.error_observed.wait(), timeout=1.0)
     await asyncio.wait_for(awaitable_recording_event_handler.connection_closed.wait(), timeout=1.0)
+    await asyncio.wait_for(receive_task, timeout=1.0)
 
     assert receiver.lifecycle_state == ComponentLifecycleState.STOPPED
     assert receiver._socket is None  # type: ignore[attr-defined]
