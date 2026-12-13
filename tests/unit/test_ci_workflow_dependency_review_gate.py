@@ -74,8 +74,9 @@ def _require_usable_bash() -> str:
         )
     except (OSError, subprocess.TimeoutExpired):
         pytest.skip("bash was found but cannot start a usable shell")
-    if probe.returncode != 0:
-        pytest.skip("bash was found but cannot execute shell commands")
+    else:
+        if probe.returncode != 0:
+            pytest.skip("bash was found but cannot execute shell commands")
     return bash
 
 
