@@ -325,6 +325,14 @@ Runtime diagnostics make this distinction explicit by separating:
 - queue occupancy snapshots (current + peak)
 - enqueue volume, handler dispatch attempts/failures, and inline fallback count
 
+An unexpected background worker failure is logged and retained. The public
+`DispatcherRuntimeStats.worker_failed` flag identifies that failure until an
+explicit restart creates a new worker. Counters remain cumulative across
+restarts. New ordinary background emissions raise `RuntimeError` with the
+original worker failure as their cause. Queued barrier waiters and blocked
+producers are released with a failure. Explicit inline terminal publication
+remains available to cleanup paths.
+
 For handler-failure-driven shutdown, the dispatcher uses an explicit
 `DispatcherStopPolicy` contract. Under
 `handler_failure_policy=STOP_COMPONENT`, it emits

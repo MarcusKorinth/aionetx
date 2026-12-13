@@ -4,6 +4,18 @@ All notable user-visible changes to `aionetx` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `DispatcherRuntimeStats.worker_failed` reports background worker failure for
+  the current dispatcher run.
+
+### Fixed
+
+- Dispatcher worker failures are now retrieved and logged. Normal background
+  emissions fail explicitly until restart, and queued or blocked callers are
+  released instead of hanging or silently switching to inline delivery.
+  See the [worker failure migration note](docs/breaking_changes/2026-12-13_dispatcher_worker_failure.md).
+
 ## [0.1.0] - 2026-07-05
 
 Initial public alpha release.
