@@ -1,4 +1,4 @@
-﻿# Architecture
+# Architecture
 
 This document is the canonical architectural contract for `aionetx`.
 
@@ -265,6 +265,14 @@ Required discipline:
   supported upgrade paths
 - record durable compatibility notes in `docs/breaking_changes/` when user
   adaptation is required
+
+Public settings dataclasses use keyword-only construction. Field names and
+documented defaults remain part of the API contract; constructor field order
+is not a positional calling contract. Use named fields in class patterns too.
+Renaming fields, removing fields, or changing defaults still requires the
+compatibility discipline above. The
+[settings migration note](breaking_changes/2026-12-13_keyword_only_settings.md)
+describes the change from positional construction.
 
 ## 12) Current limitations and explicit non-goals
 

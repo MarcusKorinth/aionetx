@@ -1,7 +1,9 @@
 """
 aionetx — asyncio-first transport library for TCP and UDP networking.
 
-This package exposes a curated, stable public API via :data:`PUBLIC_API`.
+This package exposes curated public exports via :data:`PUBLIC_API`. The
+project is pre-1.0; backward compatibility is not guaranteed before 1.0.
+README.md and docs/architecture.md describe the compatibility policy.
 The recommended entry point for application code is
 :class:`AsyncioNetworkFactory`, which produces managed TCP/UDP transports
 driven by dataclass-based settings (``TcpClientSettings``, ``TcpServerSettings``,

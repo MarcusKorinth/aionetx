@@ -9,7 +9,8 @@ configure output. All aionetx loggers live under the package namespace
 
 ## Logger hierarchy
 
-All module loggers derive from `__name__`, so names match the import path.
+The following components create loggers from `__name__`, so their names match
+the import path.
 
 | Logger (prefix `aionetx.implementations.asyncio_impl.`) | Component               |
 |---------------------------------------------------------|-------------------------|
@@ -20,13 +21,16 @@ All module loggers derive from `__name__`, so names match the import path.
 | `asyncio_udp_receiver`                                  | UDP receiver            |
 | `asyncio_udp_sender`                                    | UDP sender              |
 | `asyncio_multicast_receiver`                            | Multicast receiver      |
-| `event_dispatcher`                                      | Event delivery          |
-| `_tcp_server_helpers`                                   | Internal TCP server     |
-| `_tcp_client_connect`                                   | Internal TCP connect    |
-| `_tcp_connection_helpers`                               | Internal TCP connection |
-| `_asyncio_datagram_receiver_base`                       | Shared datagram base    |
 
-Setting the level on `aionetx` propagates to all of them.
+The dispatcher and internal helpers receive a component's logger adapter;
+they do not create separate module loggers. Configure the owning TCP client,
+TCP server, UDP receiver, or multicast receiver logger for dispatcher queue,
+handler-failure, and worker-failure records. TCP connection teardown helpers
+use `asyncio_tcp_connection`; connect and server helpers use their respective
+client or server logger. Shared datagram helpers use the receiver's logger.
+
+Setting the level on `aionetx` supplies the inherited default for these loggers.
+An explicitly configured child logger can override that level.
 
 ---
 
@@ -76,8 +80,9 @@ user-visible degradation or misconfiguration:
 
 - **UDP `sendto()` / `recvfrom()` fallback polling.** Emitted once per
   sender/receiver when the running event loop does not expose
-  `sock_sendto()` / `sock_recvfrom()` (typical on Windows
-  `ProactorEventLoop`). Implies per-operation latency up to ~20 ms. See
+  callable `sock_sendto()` / `sock_recvfrom()` methods. Built-in selector and
+  Windows proactor loops provide these APIs on supported Python versions.
+  Fallback polling adds backoff up to 20 ms per retry, plus scheduling delay. See
   [`platform_notes.md`](platform_notes.md).
 - **TCP client supervision/connect failure.** Emitted when a connect or
   reconnect cycle fails before policy handling decides whether to retry or
@@ -87,7 +92,10 @@ user-visible degradation or misconfiguration:
   events, or when a configured backpressure policy drops events.
 - **Best-effort teardown warnings.** Emitted when close/shutdown cleanup,
   multicast membership cleanup, read-task shutdown, writer shutdown, or server
-  connection teardown reports a recoverable failure.
+  connection teardown reports a recoverable failure. Socket errors such as a
+  peer reset during read-task or writer shutdown produce rate-limited warnings
+  without a traceback. Unexpected non-socket exceptions retain error-level
+  traceback logging.
 - **TCP server admission/broadcast warnings.** Emitted when max connection
   limits reject an accepted connection or when a broadcast send to one
   connection fails.

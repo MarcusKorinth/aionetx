@@ -11,6 +11,9 @@ All notable user-visible changes to `aionetx` are documented in this file.
 
 ### Changed
 
+- Public settings dataclasses now require keyword arguments. See the
+  [settings migration note](docs/breaking_changes/2026-12-13_keyword_only_settings.md)
+  for positional constructor and class-pattern changes.
 - Documented how startup cancellation differs between INLINE and BACKGROUND
   delivery while a STARTING handler is active.
 - Corrected Windows UDP guidance: built-in selector and proactor loops use
@@ -60,7 +63,7 @@ All notable user-visible changes to `aionetx` are documented in this file.
 
 ## [0.1.0] - 2026-07-05
 
-Initial public alpha release.
+Initial public alpha release for Python 3.11 and newer.
 
 ### Added
 
@@ -77,37 +80,5 @@ Initial public alpha release.
   lifecycle reference
 - tests, examples, typing metadata, and CI/release verification gates
 
-### Changed
-
-- require Python 3.11 or newer
-- Documentation now distinguishes possible future narrow TCP `ssl=` /
-  `ssl.SSLContext` transport wiring from higher-layer authentication,
-  certificate-management, DTLS, service-mesh, and application-security scope.
-
-### Fixed
-
-- README and reconnect heartbeat example wording now describe heartbeat bytes
-  as advisory application-level probes, not built-in peer-health detection.
-- Dispatcher documentation now describes the `emit_and_wait()` stop/drop
-  `RuntimeError` path for completion-barrier callers.
-- TCP connections now wait for opened-event handlers before starting reads,
-  preserving per-connection event ordering across dispatch modes.
-- TCP close and stop paths now defer handler-origin terminal events until the
-  active same-connection handler has returned.
-- TCP client/server stop paths and connection close paths now preserve deferred
-  terminal publication when an external caller is cancelled while an inline
-  bytes handler is still active.
-- TCP server `stop()` now joins an active handler-origin deferred stop waiter
-  even after lifecycle state has reached `STOPPED`, so overlapping callers do
-  not return before terminal publication and dispatcher shutdown finish.
-- TCP servers now suppress stale `RUNNING` lifecycle publication when a
-  `STARTING` lifecycle handler stops startup.
-- UDP receivers now preserve deferred stop publication when stop originates
-  from a handler or when an external stop caller is cancelled.
-- UDP and multicast receivers now abort startup when a STARTING lifecycle
-  handler stops the receiver, preventing stale socket or running state.
-- TCP clients now suppress stale RUNNING lifecycle publication when a
-  STARTING lifecycle handler stops the client.
-- TCP and datagram deferred-close failure paths now retrieve deferred waiter
-  exceptions before re-raising, avoiding asyncio unretrieved-future shutdown
-  warnings while preserving the original close-publication error.
+[Unreleased]: https://github.com/MarcusKorinth/aionetx/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/MarcusKorinth/aionetx/releases/tag/v0.1.0

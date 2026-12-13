@@ -10,7 +10,7 @@ Open a GitHub issue:
 
 Please include:
 
-- aionetx version (`pip show aionetx`)
+- aionetx version (`python -c "import aionetx, importlib.metadata; print(importlib.metadata.version('aionetx'))"`)
 - Python version and OS
 - the event-loop policy if non-default (for example `WindowsSelectorEventLoopPolicy`)
 - a minimal reproducer, expected behavior, and actual behavior

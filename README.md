@@ -461,17 +461,17 @@ dispatcher diagnostics through `dispatcher_runtime_stats`. The snapshot type is
 part of the advanced public API and can be imported as
 `from aionetx.api import DispatcherRuntimeStats`.
 
-The public counters make drop causes explicit at runtime:
+The public snapshot reports:
 
 - backpressure drops are tracked separately for `DROP_OLDEST` and `DROP_NEWEST`
 - shutdown and terminal cleanup drops are tracked separately from overload drops
 - dispatcher runtime stats include enqueue volume, handler dispatch attempts,
   handler failures, inline fallback count, and queue depth peak/current snapshots
-- `worker_failed` records a failed background worker until explicit restart;
-  ordinary background emissions then raise with the original error as cause
+- `worker_failed` identifies an unexpected worker failure in the current run;
+  an explicit restart clears this flag, while counters remain cumulative
 
-Use those diagnostics to distinguish overload tuning problems from intentional
-deterministic-shutdown cutoffs.
+Use those diagnostics to distinguish overload, intentional shutdown cutoffs,
+and a failed worker.
 
 For lifecycle/cancellation/shutdown contract details, see `docs/architecture.md`, [`docs/lifecycle.md`](docs/lifecycle.md), and the runtime/integration tests in `tests/`.
 
@@ -675,6 +675,7 @@ Primary root exports include:
 - settings dataclasses: `TcpClientSettings`, `TcpServerSettings`, `UdpReceiverSettings`, `UdpSenderSettings`, `MulticastReceiverSettings`
 - `TcpReconnectSettings`, `TcpHeartbeatSettings`, `HeartbeatProviderProtocol`
 - `EventDeliverySettings`
+- `HeartbeatConfigurationError`, `__version__`
 - `BytesReceivedEvent`, `NetworkEvent`
 - `BaseNetworkEventHandler`, `ComponentLifecycleState`
 
@@ -725,6 +726,10 @@ Recommended usage hierarchy:
 - Compatibility-impacting changes should be called out clearly in `CHANGELOG.md`, and sustained upgrade-path guidance belongs in `docs/breaking_changes/` when needed.
 
 Compatibility details are documented directly in `docs/architecture.md`, `README.md`, and `CHANGELOG.md`.
+
+Public settings dataclasses require keyword arguments. Use named fields in
+class patterns too; see the
+[settings migration note](docs/breaking_changes/2026-12-13_keyword_only_settings.md).
 
 ---
 
@@ -860,21 +865,26 @@ Choose direct `asyncio` if you need very custom low-level control and are comfor
 
 ## Documentation map
 
-- `README.md`: public overview, core semantics, event flow, and practical usage examples
-- `docs/architecture.md`: canonical architecture, constraints, consolidated decisions (formerly ADR knowledge), and current limitations
-- `docs/lifecycle.md`: stop-during-state, caller-origin, dispatch-mode, waiter, cancellation, and terminal-event matrix
-- `docs/platform_notes.md`: platform-specific runtime behavior (socket bind reuse/exclusivity, UDP fallback polling on Windows)
-- `docs/timing_and_latency.md`: timing envelope, what aionetx guarantees and does not, suitability statement
-- `docs/logging.md`: logger hierarchy, structured context, recommended levels, and a minimal `dictConfig`
-- `docs/reproducible_build.md`: release artifact verification, provenance/SBOM checks, and reproducible rebuild recipe
-- `docs/breaking_changes/README.md`: compatibility-note format and expectations for supported upgrade-path changes
-- `bench/README.md`: local, non-contractual benchmark harnesses for contributor before/after measurements
-- `CHANGELOG.md`: user-visible changes per release, in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format
-- `SECURITY.md`: supported versions, private vulnerability reporting, security-scope boundaries, secrets policy, SCA/SAST thresholds, threat model, and security assurance case
-- `GOVERNANCE.md`: decision model, project roles, access review expectations, and current single-maintainer continuity limits
-- `SUPPORT.md`: how to get help, report issues, and ask questions
-- `CONTRIBUTING.md`: concise contribution workflow, DCO sign-off, and review expectations
-- `CODE_OF_CONDUCT.md`: Contributor Covenant v2.1, community standards, and enforcement contact
+This README is the documentation landing page linked from the package metadata.
+The map below links the detailed guides and examples.
+
+- [README.md](README.md): public overview, core semantics, event flow, and practical usage examples
+- [docs/architecture.md](docs/architecture.md): canonical architecture, constraints, consolidated decisions, and current limitations
+- [docs/lifecycle.md](docs/lifecycle.md): stop-during-state, caller-origin, dispatch-mode, waiter, cancellation, and terminal-event matrix
+- [docs/platform_notes.md](docs/platform_notes.md): platform-specific runtime behavior (socket bind reuse/exclusivity, native UDP support, and polling fallback for loops without datagram awaitables)
+- [docs/timing_and_latency.md](docs/timing_and_latency.md): timing envelope, guarantees, limits, and suitability statement
+- [docs/logging.md](docs/logging.md): logger hierarchy, structured context, recommended levels, and a minimal `dictConfig`
+- [docs/reproducible_build.md](docs/reproducible_build.md): release artifact verification, provenance/SBOM checks, and reproducible rebuild recipe
+- [docs/roadmap.md](docs/roadmap.md): candidate transport work and the proposed scope of TCP TLS wiring
+- [docs/breaking_changes/README.md](docs/breaking_changes/README.md): compatibility notes and expectations for supported upgrade-path changes
+- [examples/README.md](examples/README.md): runnable examples and recommended reading order
+- [bench/README.md](bench/README.md): local, non-contractual benchmark harnesses for contributor before/after measurements
+- [CHANGELOG.md](CHANGELOG.md): user-visible changes per release, in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format
+- [SECURITY.md](SECURITY.md): supported versions, private vulnerability reporting, security-scope boundaries, secrets policy, SCA/SAST thresholds, threat model, and security assurance case
+- [GOVERNANCE.md](GOVERNANCE.md): decision model, project roles, access review expectations, and current single-maintainer continuity limits
+- [SUPPORT.md](SUPPORT.md): how to get help, report issues, and ask questions
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution workflow, DCO sign-off, and review expectations
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Contributor Covenant v2.1, community standards, and enforcement policy
 
 ---
 

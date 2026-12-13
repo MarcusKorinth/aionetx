@@ -35,6 +35,38 @@ def test_reconnect_settings_validate_success() -> None:
     ).validate()
 
 
+@pytest.mark.parametrize(
+    ("settings_type", "kwargs"),
+    [
+        (TcpClientSettings, {"host": "127.0.0.1", "port": 10001}),
+        (TcpServerSettings, {"host": "127.0.0.1", "port": 10001, "max_connections": 4}),
+        (UdpSenderSettings, {"default_host": "127.0.0.1", "default_port": 10001}),
+        (UdpReceiverSettings, {"host": "127.0.0.1", "port": 10001}),
+        (MulticastReceiverSettings, {"group_ip": "239.1.2.3", "port": 10001}),
+        (TcpReconnectSettings, {"enabled": True}),
+        (TcpHeartbeatSettings, {"enabled": True}),
+        (EventDeliverySettings, {"dispatch_mode": EventDispatchMode.INLINE}),
+    ],
+)
+def test_public_settings_require_keyword_arguments(settings_type, kwargs) -> None:
+    settings_type(**kwargs).validate()
+    with pytest.raises(TypeError):
+        settings_type(*kwargs.values())
+
+
+def test_settings_class_patterns_use_named_fields() -> None:
+    settings = TcpClientSettings(host="127.0.0.1", port=10001)
+    match settings:
+        case TcpClientSettings(host="127.0.0.1", port=10001):
+            pass
+        case _:
+            pytest.fail("keyword class pattern did not match")
+    with pytest.raises(TypeError):
+        match settings:
+            case TcpClientSettings(_, _):
+                pytest.fail("positional class pattern unexpectedly matched")
+
+
 def test_reconnect_settings_validate_success_with_jitter() -> None:
     TcpReconnectSettings(
         enabled=True,
