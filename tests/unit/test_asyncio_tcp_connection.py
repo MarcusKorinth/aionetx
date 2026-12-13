@@ -1987,10 +1987,10 @@ async def test_repeated_send_timeouts_leave_payloads_queued_for_later_delivery(
 ) -> None:
     class BufferedWriter(_DummyWriter):
         def __init__(self) -> None:
+            super().__init__()
             self.pending: list[bytes] = []
             self.delivered: list[bytes] = []
             self.release_drain = asyncio.Event()
-            self.closed = False
 
         def write(self, data: bytes) -> None:
             self.pending.append(data)
