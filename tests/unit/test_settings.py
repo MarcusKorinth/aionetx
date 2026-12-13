@@ -57,8 +57,8 @@ def test_public_settings_require_keyword_arguments(settings_type, kwargs) -> Non
 def test_settings_class_patterns_use_named_fields() -> None:
     settings = TcpClientSettings(host="127.0.0.1", port=10001)
     match settings:
-        case TcpClientSettings(host=host, port=port):
-            assert (host, port) == ("127.0.0.1", 10001)
+        case TcpClientSettings(host="127.0.0.1", port=10001):
+            pass
         case _:
             pytest.fail("keyword class pattern did not match")
     with pytest.raises(TypeError):
