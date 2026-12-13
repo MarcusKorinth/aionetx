@@ -29,6 +29,9 @@ from aionetx.implementations.asyncio_impl._datagram_receiver_state import (
     DatagramStopSnapshot as _DatagramStopSnapshot,
     SocketCleanup,
 )
+from aionetx.implementations.asyncio_impl._deferred_stop_completion import (
+    schedule_deferred_stop_completion,
+)
 from aionetx.implementations.asyncio_impl.event_dispatcher import AsyncioEventDispatcher
 from aionetx.implementations.asyncio_impl.lifecycle_internal import LifecycleRole
 from aionetx.implementations.asyncio_impl.lifecycle_internal import (
@@ -38,6 +41,7 @@ from aionetx.implementations.asyncio_impl.lifecycle_internal import (
 from aionetx.implementations.asyncio_impl.runtime_utils import (
     WarningRateLimiter,
     assert_running_on_owner_loop,
+    await_coroutine_completion_preserving_cancellation,
     await_task_completion_preserving_cancellation,
 )
 
@@ -244,7 +248,6 @@ class _AsyncioDatagramReceiverBase:
         else:
             self._complete_stop_waiter_after_owned_stop(
                 stop_waiter=stop_waiter,
-                provenance=provenance,
                 stop_state=stop_state,
             )
         finally:
@@ -479,21 +482,13 @@ class _AsyncioDatagramReceiverBase:
         self,
         *,
         stop_waiter: asyncio.Future[None] | None,
-        provenance: _DatagramStopProvenance,
         stop_state: _DatagramStopExecutionState,
     ) -> None:
-        """Complete or delegate the owner stop waiter after successful execution."""
+        """Complete the owner waiter unless another path owns its completion."""
         if stop_waiter is None or stop_waiter.done():
             return
-        if stop_state.stop_waiter_completion_deferred:
-            return
-        if provenance.handler_originated and stop_state.deferred_close_waiter is not None:
-            self._complete_stop_waiter_after_deferred_close(
-                stop_waiter, stop_state.deferred_close_waiter
-            )
-            stop_state.stop_waiter_completion_deferred = True
-            return
-        stop_waiter.set_result(None)
+        if not stop_state.stop_waiter_completion_deferred:
+            stop_waiter.set_result(None)
 
     async def _clear_stop_waiter_if_current(self, stop_waiter: asyncio.Future[None] | None) -> None:
         """Clear the shared stop waiter when the caller still owns it."""
@@ -501,29 +496,6 @@ class _AsyncioDatagramReceiverBase:
             if self._runtime.stop_waiter is stop_waiter:
                 self._runtime.stop_waiter = None
                 self._runtime.stop_owner_task = None
-
-    def _complete_stop_waiter_after_deferred_close(
-        self,
-        stop_waiter: asyncio.Future[None],
-        deferred_close_waiter: asyncio.Future[None],
-    ) -> None:
-        """Release external stop waiters after handler-originated deferred close publication."""
-
-        async def _complete() -> None:
-            try:
-                await asyncio.shield(deferred_close_waiter)
-            except (Exception, asyncio.CancelledError) as error:
-                if not stop_waiter.done():
-                    stop_waiter.set_exception(error)
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        stop_waiter.exception()
-            else:
-                if not stop_waiter.done():
-                    stop_waiter.set_result(None)
-            finally:
-                await self._clear_stop_waiter_if_current(stop_waiter)
-
-        _ = asyncio.create_task(_complete())
 
     def _complete_stop_waiter_after_deferred_close_and_stop(
         self,
@@ -534,40 +506,33 @@ class _AsyncioDatagramReceiverBase:
     ) -> None:
         """Complete terminal stop publication after close was deferred elsewhere."""
 
-        async def _complete() -> None:
+        async def _publish_terminal_events() -> None:
             first_error: BaseException | None = None
             try:
-                try:
-                    await asyncio.shield(deferred_close_waiter)
-                except (Exception, asyncio.CancelledError) as error:
+                await asyncio.shield(deferred_close_waiter)
+            except (Exception, asyncio.CancelledError) as error:
+                first_error = error
+            try:
+                await self._publish_stopped_transition_if_needed(
+                    snapshot, emit_event=first_error is None
+                )
+            except (Exception, asyncio.CancelledError) as error:
+                if first_error is None:
                     first_error = error
+            if snapshot.stop_dispatcher:
                 try:
-                    await self._publish_stopped_transition_if_needed(
-                        snapshot, emit_event=first_error is None
-                    )
+                    await self._event_dispatcher.stop()
                 except (Exception, asyncio.CancelledError) as error:
                     if first_error is None:
                         first_error = error
-                if snapshot.stop_dispatcher:
-                    try:
-                        await self._event_dispatcher.stop()
-                    except (Exception, asyncio.CancelledError) as error:
-                        if first_error is None:
-                            first_error = error
-                if first_error is not None:
-                    raise first_error
-            except (Exception, asyncio.CancelledError) as error:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_exception(error)
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        stop_waiter.exception()
-            else:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_result(None)
-            finally:
-                await self._clear_stop_waiter_if_current(stop_waiter)
+            if first_error is not None:
+                raise first_error
 
-        _ = asyncio.create_task(_complete())
+        schedule_deferred_stop_completion(
+            stop_waiter=stop_waiter,
+            complete=_publish_terminal_events,
+            clear_waiter=self._clear_stop_waiter_if_current,
+        )
 
     def _complete_stop_waiter_after_deferred_stop_events(
         self,
@@ -576,51 +541,44 @@ class _AsyncioDatagramReceiverBase:
     ) -> None:
         """Publish terminal stop events after a handler-originated stop unwinds."""
 
-        async def _complete() -> None:
+        async def _publish_terminal_events() -> None:
             first_error: BaseException | None = None
-            try:
-                await self._event_dispatcher.wait_for_handler_context()
-                with self._event_dispatcher.inline_delivery_context():
+            await self._event_dispatcher.wait_for_handler_context()
+            with self._event_dispatcher.inline_delivery_context():
+                try:
+                    await self._publish_stopping_transition(snapshot)
+                except (Exception, asyncio.CancelledError) as error:
+                    first_error = error
+                if first_error is None:
                     try:
-                        await self._publish_stopping_transition(snapshot)
+                        _, deferred_close_waiter = await self._publish_closed_event_if_needed(
+                            snapshot
+                        )
+                        if deferred_close_waiter is not None:
+                            await asyncio.shield(deferred_close_waiter)
                     except (Exception, asyncio.CancelledError) as error:
                         first_error = error
+                try:
+                    await self._publish_stopped_transition_if_needed(
+                        snapshot, emit_event=first_error is None
+                    )
+                except (Exception, asyncio.CancelledError) as error:
                     if first_error is None:
-                        try:
-                            _, deferred_close_waiter = await self._publish_closed_event_if_needed(
-                                snapshot
-                            )
-                            if deferred_close_waiter is not None:
-                                await asyncio.shield(deferred_close_waiter)
-                        except (Exception, asyncio.CancelledError) as error:
-                            first_error = error
-                    try:
-                        await self._publish_stopped_transition_if_needed(
-                            snapshot, emit_event=first_error is None
-                        )
-                    except (Exception, asyncio.CancelledError) as error:
-                        if first_error is None:
-                            first_error = error
-                if snapshot.stop_dispatcher:
-                    try:
-                        await self._event_dispatcher.stop()
-                    except (Exception, asyncio.CancelledError) as error:
-                        if first_error is None:
-                            first_error = error
-                if first_error is not None:
-                    raise first_error
-            except (Exception, asyncio.CancelledError) as error:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_exception(error)
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        stop_waiter.exception()
-            else:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_result(None)
-            finally:
-                await self._clear_stop_waiter_if_current(stop_waiter)
+                        first_error = error
+            if snapshot.stop_dispatcher:
+                try:
+                    await self._event_dispatcher.stop()
+                except (Exception, asyncio.CancelledError) as error:
+                    if first_error is None:
+                        first_error = error
+            if first_error is not None:
+                raise first_error
 
-        _ = asyncio.create_task(_complete())
+        schedule_deferred_stop_completion(
+            stop_waiter=stop_waiter,
+            complete=_publish_terminal_events,
+            clear_waiter=self._clear_stop_waiter_if_current,
+        )
 
     async def _plan_stop_snapshot(self) -> _DatagramStopSnapshot:
         """Detach stop-time resources under lock and return the resulting stop snapshot."""
@@ -766,25 +724,9 @@ class _AsyncioDatagramReceiverBase:
 
     async def _publish_deferred_close_after_opened_event_preserving_cancellation(self) -> bool:
         """Publish deferred close even if receiver startup is cancelled at the barrier."""
-        publish_task = asyncio.create_task(self._publish_deferred_close_after_opened_event())
-        caller_cancelled = False
-        try:
-            while True:
-                try:
-                    result = await asyncio.shield(publish_task)
-                    break
-                except asyncio.CancelledError:
-                    caller_cancelled = True
-                    if publish_task.done():
-                        publish_task.result()
-                        break
-                    continue
-        finally:
-            if caller_cancelled and not publish_task.done():
-                _ = await asyncio.shield(publish_task)
-        if caller_cancelled:
-            raise asyncio.CancelledError
-        return result
+        return await await_coroutine_completion_preserving_cancellation(
+            self._publish_deferred_close_after_opened_event()
+        )
 
     async def _publish_deferred_close_after_opened_event(self) -> bool:
         """Publish a close event deferred until ConnectionOpenedEvent handling completed."""

@@ -23,6 +23,11 @@ from aionetx.api.error_policy import ErrorPolicy
 from aionetx.api.heartbeat_provider_protocol import HeartbeatProviderProtocol
 from aionetx.api.network_event_handler_protocol import NetworkEventHandlerProtocol
 from aionetx.api.tcp_client import TcpClientProtocol, TcpClientSettings
+from aionetx.implementations.asyncio_impl._deferred_stop_completion import (
+    complete_deferred_tcp_stop,
+    schedule_deferred_stop_completion,
+    wait_for_deferred_closes,
+)
 from aionetx.implementations.asyncio_impl._tcp_client_connect import (
     connect_once,
     start_heartbeat_sender,
@@ -710,35 +715,19 @@ class AsyncioTcpClient(_ClientRuntimeAccessors, TcpClientProtocol):
     ) -> None:
         """Publish terminal stop events after a handler-originated stop unwinds."""
 
-        async def _complete() -> None:
-            try:
-                await self._event_dispatcher.wait_for_handler_context()
-                with self._event_dispatcher.inline_delivery_context():
-                    await self._emit_lifecycle_event(stopping_event)
-                    if deferred_close_waiters:
-                        await asyncio.gather(
-                            *(asyncio.shield(waiter) for waiter in deferred_close_waiters)
-                        )
-                    if supervisor_task is not None:
-                        await await_task_completion_preserving_cancellation(supervisor_task)
-                    await self._emit_lifecycle_event(stopped_event)
-                if stop_dispatcher:
-                    await self._event_dispatcher.stop()
-            except (Exception, asyncio.CancelledError) as error:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_exception(error)
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        stop_waiter.exception()
-            else:
-                if stop_waiter is not None and not stop_waiter.done():
-                    stop_waiter.set_result(None)
-            finally:
-                async with self._state_lock:
-                    if self._stop_waiter is stop_waiter:
-                        self._stop_waiter = None
-                        self._stop_owner_task = None
-
-        _ = asyncio.create_task(_complete())
+        schedule_deferred_stop_completion(
+            stop_waiter=stop_waiter,
+            complete=lambda: complete_deferred_tcp_stop(
+                dispatcher=self._event_dispatcher,
+                publish_lifecycle_event=self._emit_lifecycle_event,
+                stopping_event=stopping_event,
+                stopped_event=stopped_event,
+                deferred_close_waiters=deferred_close_waiters,
+                supervisor_task=supervisor_task,
+                stop_dispatcher=stop_dispatcher,
+            ),
+            clear_waiter=self._clear_stop_waiter_if_current,
+        )
 
     def _complete_stop_waiter_after_deferred_closes(
         self,
@@ -747,24 +736,18 @@ class AsyncioTcpClient(_ClientRuntimeAccessors, TcpClientProtocol):
     ) -> None:
         """Release external stop waiters after handler-originated deferred close publication."""
 
-        async def _complete() -> None:
-            try:
-                await asyncio.gather(*(asyncio.shield(waiter) for waiter in deferred_close_waiters))
-            except (Exception, asyncio.CancelledError) as error:
-                if not stop_waiter.done():
-                    stop_waiter.set_exception(error)
-                    with contextlib.suppress(Exception, asyncio.CancelledError):
-                        stop_waiter.exception()
-            else:
-                if not stop_waiter.done():
-                    stop_waiter.set_result(None)
-            finally:
-                async with self._state_lock:
-                    if self._stop_waiter is stop_waiter:
-                        self._stop_waiter = None
-                        self._stop_owner_task = None
+        schedule_deferred_stop_completion(
+            stop_waiter=stop_waiter,
+            complete=lambda: wait_for_deferred_closes(deferred_close_waiters),
+            clear_waiter=self._clear_stop_waiter_if_current,
+        )
 
-        _ = asyncio.create_task(_complete())
+    async def _clear_stop_waiter_if_current(self, stop_waiter: asyncio.Future[None] | None) -> None:
+        """Clear the shared stop waiter when the caller still owns it."""
+        async with self._state_lock:
+            if self._stop_waiter is stop_waiter:
+                self._stop_waiter = None
+                self._stop_owner_task = None
 
     async def _on_connection_closed(self, connection: AsyncioTcpConnection) -> None:
         """Detach the closed connection, notify waiters, and stop heartbeats."""

@@ -14,7 +14,8 @@ import random
 import socket
 import sys
 import time
-from typing import Any
+from collections.abc import Coroutine
+from typing import Any, TypeVar
 
 from aionetx.api.heartbeat import TcpHeartbeatSettings
 from aionetx.api.errors import HeartbeatConfigurationError
@@ -26,6 +27,8 @@ from aionetx.api.tcp_reconnect_settings import TcpReconnectSettings
 _HEARTBEAT_PROVIDER_REQUIRED_MESSAGE = (
     "Heartbeat is enabled but no heartbeat_provider was supplied."
 )
+
+_ResultT = TypeVar("_ResultT")
 
 
 class WarningRateLimiter:
@@ -174,6 +177,31 @@ async def await_task_completion_preserving_cancellation(task: asyncio.Task[objec
             break
     if caller_cancelled:
         raise asyncio.CancelledError
+
+
+async def await_coroutine_completion_preserving_cancellation(
+    coroutine: Coroutine[Any, Any, _ResultT],
+) -> _ResultT:
+    """Run publication to completion, preserving its result and caller cancellation."""
+    task = asyncio.create_task(coroutine)
+    caller_cancelled = False
+    try:
+        while True:
+            try:
+                result = await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                caller_cancelled = True
+                if task.done():
+                    task.result()
+                    break
+                continue
+    finally:
+        if caller_cancelled and not task.done():
+            _ = await asyncio.shield(task)
+    if caller_cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 async def await_future_completion_preserving_cancellation(
