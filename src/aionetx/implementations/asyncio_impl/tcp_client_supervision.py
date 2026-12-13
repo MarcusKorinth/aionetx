@@ -195,6 +195,8 @@ class TcpClientConnectionSupervisor:
     def _determine_failure_outcome(self, error: Exception) -> _FailureOutcome:
         """Resolve error policy and reconnect timing for one failed connect cycle."""
         policy = self._capture_failure_state(error)
+        if policy == ErrorPolicy.FAIL_FAST:
+            return _FailureOutcome(policy=policy, reconnect=_ReconnectPlan.disabled())
         return _FailureOutcome(policy=policy, reconnect=self._plan_reconnect())
 
     async def _start_connect_attempt(self) -> bool:
@@ -229,6 +231,7 @@ class TcpClientConnectionSupervisor:
 
     async def _schedule_reconnect_after_disconnect(self) -> bool:
         """Plan and wait for the next reconnect after a clean disconnect."""
+        await self._shutdown_active_resources()
         return await self._sleep_until_next_reconnect(reconnect=self._plan_reconnect())
 
     def _capture_failure_state(self, error: Exception) -> ErrorPolicy:
@@ -358,7 +361,11 @@ class TcpClientConnectionSupervisor:
         """Stop heartbeat before connection close to preserve teardown order."""
         client = self._client
         await client._stop_heartbeat_sender()
-        await client._close_current_connection()
+        deferred_waiters = await client._close_current_connection()
+        async with client._state_lock:
+            explicit_stop_in_progress = client._stop_waiter is not None
+        if deferred_waiters and not explicit_stop_in_progress:
+            await asyncio.gather(*(asyncio.shield(waiter) for waiter in deferred_waiters))
 
     async def _publish_terminal_lifecycle_transitions(self) -> None:
         """Emit any remaining STOPPING/STOPPED lifecycle events in order."""

@@ -344,7 +344,7 @@ async def test_wait_until_connected_fails_when_server_never_available(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_wait_until_connected_does_not_fail_immediately_before_start(
+async def test_wait_until_connected_requires_start_even_with_available_peer(
     recording_event_handler,
     unused_tcp_port: int,
 ) -> None:
@@ -366,14 +366,12 @@ async def test_wait_until_connected_does_not_fail_immediately_before_start(
         event_handler=recording_event_handler,
     )
     try:
-        waiter_task = asyncio.create_task(
-            client.wait_until_connected(timeout_seconds=2.0, poll_interval_seconds=0.02)
-        )
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(waiter_task), timeout=0.05)
-        assert waiter_task.done() is False
+        with pytest.raises(ConnectionError, match="not been started"):
+            await client.wait_until_connected(timeout_seconds=2.0, poll_interval_seconds=0.02)
+        assert client.lifecycle_state == ComponentLifecycleState.STOPPED
+        assert client.connection is None
         await client.start()
-        connection = await waiter_task
+        connection = await client.wait_until_connected(timeout_seconds=2.0)
         assert connection.is_connected
     finally:
         await client.stop()
@@ -527,9 +525,7 @@ async def test_client_fail_fast_policy_stops_supervision(recording_event_handler
     # FAIL_FAST policy: exactly 1 attempt is made, then the client stops.
     assert len(recording_event_handler.reconnect_attempt_failed_events) == 1
     assert recording_event_handler.reconnect_scheduled_events == []
-    assert recording_event_handler.reconnect_attempt_failed_events[
-        0
-    ].next_delay_seconds == pytest.approx(0.05)
+    assert recording_event_handler.reconnect_attempt_failed_events[0].next_delay_seconds is None
 
     with pytest.raises(ConnectionError):
         await client.wait_until_connected(timeout_seconds=0.2)

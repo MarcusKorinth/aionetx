@@ -135,7 +135,6 @@ class AsyncioTcpConnection(ConnectionProtocol):
             raise RuntimeError(
                 f"Connection '{self._connection_id}' cannot be started from state '{self._state.value}'."
             )
-        self._state = ConnectionState.CONNECTING
         self._state = ConnectionState.CONNECTED
         try:
             await self._notify_ready_callback()
@@ -179,6 +178,14 @@ class AsyncioTcpConnection(ConnectionProtocol):
     async def send(self, data: BytesLike) -> None:
         """
         Write bytes-like payload to the socket stream.
+
+        The payload is snapshotted before writing, including non-contiguous
+        memoryviews. Reusing the original buffer after return or a drain
+        timeout cannot alter the accepted write.
+
+        A timeout only bounds the drain wait. The payload can remain buffered
+        and arrive later; the connection stays open. Stop sending after a
+        timeout to avoid adding more queued bytes. Retrying can duplicate bytes.
 
         Arguments:
             data (BytesLike): Raw payload to write to the peer.
@@ -228,6 +235,34 @@ class AsyncioTcpConnection(ConnectionProtocol):
           is re-raised only when the shared close task completes successfully.
         - Publication failures still propagate and leave reconciliation coherent.
         """
+        first_error: BaseException | None = None
+        try:
+            await self._close_shared_lifecycle()
+        except (Exception, asyncio.CancelledError) as error:
+            first_error = error
+        try:
+            await self._join_deferred_close_publisher()
+        except (Exception, asyncio.CancelledError) as error:
+            if first_error is None or isinstance(first_error, asyncio.CancelledError):
+                first_error = error
+        if first_error is not None:
+            raise first_error
+
+    async def _join_deferred_close_publisher(self) -> None:
+        """Join deferred publication after its waiter settles without self-waiting."""
+        publisher = self._deferred_close_publish_task
+        if publisher is None or publisher is asyncio.current_task():
+            return
+        if self._event_dispatcher.current_task_is_dispatching_handler(
+            self._connection_id
+        ) or self._event_dispatcher.current_task_inherits_handler_origin_context(
+            self._connection_id
+        ):
+            return
+        await await_task_completion_preserving_cancellation(cast(asyncio.Task[object], publisher))
+
+    async def _close_shared_lifecycle(self) -> None:
+        """Run or join the shared close lifecycle and publication waiter."""
         close_task: asyncio.Task[None]
         async with self._close_lock:
             current_task = asyncio.current_task()
@@ -647,7 +682,7 @@ class AsyncioTcpConnection(ConnectionProtocol):
         )
         published_successfully = False
         try:
-            await self._event_dispatcher.emit(closed_event)
+            await self._event_dispatcher.emit(closed_event, require_acceptance=True)
             published_successfully = True
         finally:
             async with self._close_lock:

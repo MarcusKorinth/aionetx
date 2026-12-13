@@ -54,6 +54,19 @@ class ConnectionProtocol(ByteSenderProtocol, Protocol):
         """
         Send raw bytes-like payload over the transport.
 
+        Payload data is normalized to an immutable snapshot before writing;
+        non-contiguous memoryviews are accepted. Once this coroutine has
+        written the payload, reusing the original buffer after return, timeout,
+        or cancellation cannot change bytes already queued for that write.
+
+        The timeout bounds the drain wait after the payload is written. On
+        timeout, bytes may remain queued and arrive later; the connection stays
+        open and no error event is emitted for the direct call. Repeated sends
+        can add more buffered bytes. Stop sending after a timeout and close the
+        connection before deciding whether to reconnect or retry. Graceful close
+        may still flush queued bytes and cannot establish whether earlier bytes
+        reached the peer. Retrying the same payload can duplicate it.
+
         Args:
             data: Bytes-like payload to write to the peer.
 

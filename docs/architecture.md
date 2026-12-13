@@ -70,6 +70,14 @@ Failures are surfaced through events (network/reconnect/close/error), not via a 
 
 ### Lifecycle invariants
 
+- A new `start()` joins active shutdown before opening another runtime.
+  Calls from that shutdown's handler, its awaited child, or its owner raise
+  `NetworkRuntimeError` to avoid self-joining.
+- External stop and close calls join retained deferred cleanup tasks, including
+  task tails after publication waiters settle.
+- A cancelled stop owner completes cleanup before re-raising its cancellation.
+  Other stop callers observe the cleanup result independently.
+
 The following invariants are part of the public contract and are relied on by
 the semantic test suite:
 

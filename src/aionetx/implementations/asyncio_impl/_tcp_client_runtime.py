@@ -26,6 +26,7 @@ class _ClientRuntimeState:
     has_started: bool = False
     connection: AsyncioTcpConnection | None = None
     starting_connection: AsyncioTcpConnection | None = None
+    closing_connection: AsyncioTcpConnection | None = None
     heartbeat_sender: AsyncioHeartbeatSender | None = None
     connection_closed_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_connect_error: Exception | None = None
@@ -81,6 +82,14 @@ class _ClientRuntimeAccessors:
     @_starting_connection.setter
     def _starting_connection(self: _HasClientRuntime, value: AsyncioTcpConnection | None) -> None:
         self._runtime.starting_connection = value
+
+    @property
+    def _closing_connection(self: _HasClientRuntime) -> AsyncioTcpConnection | None:
+        return self._runtime.closing_connection
+
+    @_closing_connection.setter
+    def _closing_connection(self: _HasClientRuntime, value: AsyncioTcpConnection | None) -> None:
+        self._runtime.closing_connection = value
 
     @property
     def _heartbeat_sender(self: _HasClientRuntime) -> AsyncioHeartbeatSender | None:

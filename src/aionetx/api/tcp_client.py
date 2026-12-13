@@ -41,10 +41,13 @@ class TcpClientSettings:
         heartbeat: TCP keep-alive scheduling policy. When ``enabled=True`` the
             configured ``HeartbeatProviderProtocol`` is asked every interval
             whether to send a heartbeat payload. Defaults to disabled.
-        error_policy: Optional strategy for runtime send/receive failures.
-            ``ErrorPolicy.RETRY`` requires ``reconnect.enabled=True``.
-            ``None`` (default) lets the transport surface errors via events
-            without an implicit retry policy.
+        error_policy: Policy for failed connect/supervision cycles, rather than
+            an override for individual connection send/read error handling.
+            ``None`` resolves to ``RETRY`` when reconnect is enabled and
+            ``FAIL_FAST`` otherwise. Explicit ``RETRY`` requires reconnect.
+            ``IGNORE`` suppresses the cycle's ``NetworkErrorEvent`` but still
+            publishes ``ReconnectAttemptFailedEvent``; further attempts depend
+            on ``reconnect.enabled``.
         receive_buffer_size: Max bytes read per underlying receive call.
             Must be ``> 0``. Defaults to 4096.
         connect_timeout_seconds: Optional per-attempt connect timeout. Must
@@ -141,14 +144,17 @@ class TcpClientProtocol(ManagedTransportProtocol, Protocol):
         Wait until an active connected connection is available.
 
         Args:
-            timeout_seconds: Optional max wait time; waits forever when ``None``.
+            timeout_seconds: Optional max wait time; no deadline when ``None``.
+                A stopped or never-started client still fails immediately.
             poll_interval_seconds: Positive interval used to re-check failure
                 conditions while waiting.
 
         Raises:
-            ConnectionError: If the client has been started and then stopped
-                before a connection becomes available, or when connection
-                establishment fails without further reconnect attempts.
+            ConnectionError: If the client has never been started, stops before
+                a connection becomes available, or connection establishment fails
+                without further reconnect attempts. A recorded connect failure
+                is retained as the exception cause.
+            ValueError: If ``poll_interval_seconds`` is less than or equal to zero.
             asyncio.TimeoutError: When ``timeout_seconds`` is provided and the
                 timeout expires first.
 

@@ -144,6 +144,159 @@ class _FailOnClientLifecycleState:
 
 # Runtime-state ownership and basic supervision wiring.
 @pytest.mark.asyncio
+@pytest.mark.behavior_critical
+async def test_fail_fast_connect_failure_has_no_next_delay_or_backoff_advance(
+    recording_event_handler,
+) -> None:
+    error = ConnectionRefusedError("connection refused")
+
+    async def refuse_connection(**kwargs):
+        raise error
+
+    client = AsyncioTcpClient(
+        TcpClientSettings(
+            host="127.0.0.1",
+            port=12345,
+            error_policy=ErrorPolicy.FAIL_FAST,
+            reconnect=TcpReconnectSettings(
+                enabled=True, initial_delay_seconds=0.05, max_delay_seconds=0.2
+            ),
+        ),
+        recording_event_handler,
+        connection_opener=refuse_connection,
+    )
+    await client.start()
+    try:
+        supervisor = client._supervisor_task
+        assert supervisor is not None
+        await asyncio.wait_for(supervisor, timeout=1.0)
+        assert client.lifecycle_state == ComponentLifecycleState.STOPPED
+        assert len(recording_event_handler.reconnect_attempt_failed_events) == 1
+        failure = recording_event_handler.reconnect_attempt_failed_events[0]
+        assert failure.error is error
+        assert failure.next_delay_seconds is None
+        assert recording_event_handler.reconnect_scheduled_events == []
+        assert client._backoff.next_delay() == pytest.approx(0.05)
+    finally:
+        await client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.behavior_critical
+async def test_clean_disconnect_still_reconnects_with_fail_fast_error_policy(
+    recording_event_handler, monkeypatch
+) -> None:
+    client = AsyncioTcpClient(
+        TcpClientSettings(
+            host="127.0.0.1",
+            port=12345,
+            error_policy=ErrorPolicy.FAIL_FAST,
+            reconnect=TcpReconnectSettings(enabled=True, initial_delay_seconds=0.05),
+        ),
+        recording_event_handler,
+    )
+    delays = []
+
+    async def wait_for_delay(*, delay_seconds):
+        delays.append(delay_seconds)
+        return True
+
+    supervisor = client._connection_supervisor
+    monkeypatch.setattr(supervisor, "_wait_for_reconnect_delay_or_stop", wait_for_delay)
+    client._running = True
+    client._lifecycle_state = ComponentLifecycleState.RUNNING
+    try:
+        assert await supervisor._schedule_reconnect_after_disconnect()
+        assert delays == [0.05]
+        assert len(recording_event_handler.reconnect_scheduled_events) == 1
+        assert recording_event_handler.reconnect_scheduled_events[0].delay_seconds == 0.05
+        assert recording_event_handler.reconnect_attempt_failed_events == []
+    finally:
+        await client.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch_mode", [EventDispatchMode.INLINE, EventDispatchMode.BACKGROUND])
+@pytest.mark.parametrize("stop_from_closed_handler", [False, True])
+async def test_client_peer_close_publishes_close_before_stopped(
+    dispatch_mode: EventDispatchMode, stop_from_closed_handler: bool
+) -> None:
+    events: list[object] = []
+    stopped = asyncio.Event()
+    close_peer = asyncio.Event()
+    peer_finished = asyncio.Event()
+    close_handler_active = False
+
+    async def handle_peer(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await close_peer.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            peer_finished.set()
+
+    class Handler:
+        async def on_event(self, event) -> None:
+            nonlocal close_handler_active
+            events.append(event)
+            if isinstance(event, ConnectionClosedEvent):
+                close_handler_active = True
+                if stop_from_closed_handler:
+                    await client.stop()
+                close_handler_active = False
+            if (
+                isinstance(event, ComponentLifecycleChangedEvent)
+                and event.current == ComponentLifecycleState.STOPPED
+            ):
+                assert not close_handler_active
+                stopped.set()
+
+    server = await asyncio.start_server(handle_peer, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = AsyncioTcpClient(
+        settings=TcpClientSettings(
+            host="127.0.0.1",
+            port=port,
+            reconnect=TcpReconnectSettings(enabled=False),
+            event_delivery=EventDeliverySettings(dispatch_mode=dispatch_mode),
+        ),
+        event_handler=Handler(),
+    )
+    await client.start()
+    try:
+        connection = await client.wait_until_connected(timeout_seconds=1.0)
+        supervisor = client._supervisor_task
+        assert supervisor is not None
+        close_peer.set()
+        await asyncio.wait_for(stopped.wait(), timeout=1.0)
+        if stop_from_closed_handler:
+            await asyncio.wait_for(drain_awaitable_ignoring_cancelled(supervisor), timeout=1.0)
+        else:
+            await asyncio.wait_for(asyncio.shield(supervisor), timeout=1.0)
+        await asyncio.wait_for(client.stop(), timeout=1.0)
+
+        closed_events = [event for event in events if isinstance(event, ConnectionClosedEvent)]
+        assert len(closed_events) == 1
+        stopped_event = next(
+            event
+            for event in events
+            if isinstance(event, ComponentLifecycleChangedEvent)
+            and event.current == ComponentLifecycleState.STOPPED
+        )
+        assert events.index(closed_events[0]) < events.index(stopped_event)
+        assert connection.state == ConnectionState.CLOSED
+        assert client._closing_connection is None
+        assert not client._event_dispatcher.is_running
+        assert client.dispatcher_runtime_stats.dropped_stop_phase_total == 0
+    finally:
+        close_peer.set()
+        await client.stop()
+        await asyncio.wait_for(peer_finished.wait(), timeout=1.0)
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_client_runtime_state_groups_mutable_supervision_fields(
     recording_event_handler,
 ) -> None:
@@ -653,7 +806,10 @@ async def test_client_stop_reentry_from_owner_task_is_noop(
 ) -> None:
     client = AsyncioTcpClient(
         settings=TcpClientSettings(
-            host="127.0.0.1", port=45683, reconnect=TcpReconnectSettings(enabled=False)
+            host="127.0.0.1",
+            port=45683,
+            reconnect=TcpReconnectSettings(enabled=False),
+            event_delivery=EventDeliverySettings(dispatch_mode=EventDispatchMode.INLINE),
         ),
         event_handler=recording_event_handler,
     )

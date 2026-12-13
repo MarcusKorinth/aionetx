@@ -86,7 +86,9 @@ async def wait_until_server_running(
     while True:
         if get_lifecycle_state() == ComponentLifecycleState.RUNNING:
             return
-        if get_lifecycle_state() == ComponentLifecycleState.STOPPED and get_has_started():
+        if get_lifecycle_state() == ComponentLifecycleState.STOPPED:
+            if not get_has_started():
+                raise ConnectionError(f"TCP server for {host}:{port} has not been started.")
             raise ConnectionError(f"TCP server for {host}:{port} is stopped.")
         observed_version = get_status_version()
         status_changed.clear()

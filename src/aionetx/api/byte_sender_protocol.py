@@ -30,6 +30,8 @@ class ByteSenderProtocol(Protocol):
         Implementations may differ in lifecycle, addressing, and transport
         failure semantics. A successful return means the payload was accepted
         by the local transport path; it does not guarantee remote delivery.
+        After successful return, the caller may reuse a mutable input buffer
+        without altering the accepted payload.
         Role-specific protocols document their concrete exceptions.
         """
         raise NotImplementedError

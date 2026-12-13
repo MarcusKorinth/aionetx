@@ -2,7 +2,8 @@
 Reconnect-related event dataclasses emitted by supervised TCP clients.
 
 These events describe when a reconnect attempt starts, fails, and when the
-next reconnect delay has been scheduled.
+next reconnect delay has been scheduled. The attempt-started and attempt-failed
+events also cover the initial connection attempt.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ class ReconnectAttemptStartedEvent:
 
     Attributes:
         resource_id: Canonical TCP client component identifier.
-        attempt: One-based attempt counter for the current connection cycle.
+        attempt: One-based attempt counter for the client instance. Attempt one
+            is its initial connection attempt; later numbers include retries and
+            reconnections. The counter is retained across stop/start calls.
     """
 
     resource_id: str
@@ -34,7 +37,7 @@ class ReconnectAttemptFailedEvent:
         attempt: Attempt counter that failed.
         error: Original exception raised by the failed attempt.
         next_delay_seconds: Delay before the next attempt when reconnect is
-            still scheduled, otherwise ``None``.
+            still scheduled, otherwise ``None``, including under ``FAIL_FAST``.
     """
 
     resource_id: str

@@ -553,8 +553,11 @@ async def test_udp_receiver_receive_loop_runtime_failure_emits_error_and_stops(
         event_handler=awaitable_recording_event_handler,
     )
     await receiver.start()
+    receive_task = receiver._task
+    assert receive_task is not None
     await asyncio.wait_for(awaitable_recording_event_handler.error_observed.wait(), timeout=1.0)
     await asyncio.wait_for(awaitable_recording_event_handler.connection_closed.wait(), timeout=1.0)
+    await asyncio.wait_for(receive_task, timeout=1.0)
 
     assert receiver.lifecycle_state == ComponentLifecycleState.STOPPED
     # lifecycle_state == STOPPED is the public invariant for socket release;
@@ -1716,13 +1719,17 @@ async def test_udp_receiver_cancelled_external_inline_stop_keeps_shared_waiter()
         assert not handler.terminal_event_seen.is_set()
 
         stop_task.cancel()
-        await assert_awaitable_cancelled(stop_task)
+        checkpoint = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(checkpoint.set_result, None)
+        await checkpoint
+        assert not stop_task.done()
 
         joiner_stop_task = asyncio.create_task(receiver.stop())
         await asyncio.sleep(0)
         assert not joiner_stop_task.done()
 
         handler.release_bytes.set()
+        await assert_awaitable_cancelled(stop_task)
         await asyncio.wait_for(joiner_stop_task, timeout=1.0)
         await asyncio.wait_for(handler.terminal_event_seen.wait(), timeout=1.0)
     finally:

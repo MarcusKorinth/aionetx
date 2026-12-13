@@ -57,6 +57,17 @@ TCP `ConnectionProtocol.send()` completes after the underlying `asyncio.StreamWr
 
 If the send timeout expires, direct `send()` raises `asyncio.TimeoutError`. Managed heartbeat sends emit a `NetworkErrorEvent` and stop the heartbeat sender; server broadcast emits a `NetworkErrorEvent` and closes the failed recipient connection.
 
+`send()` calls `write()` before waiting for `drain()`. Timing out that wait
+does not retract the payload: bytes may remain buffered and reach the peer
+later. The direct call keeps the connection open and emits no error event.
+Each additional send can add more buffered bytes; the timeout does not impose
+a byte limit on the transport write buffer. Stop sending after a timeout and
+close the connection before deciding whether to reconnect or retry. Closing
+prevents further sends and may still flush queued bytes; it cannot establish
+whether earlier bytes arrived.
+Retrying the same payload can duplicate it, so any delivery confirmation or
+deduplication belongs to the application protocol.
+
 Setting `connection_send_timeout_seconds=None` disables this connection-level enforcement and allows `drain()` to wait indefinitely under OS/socket backpressure. For TCP servers, `broadcast_send_timeout_seconds` is a separate outer per-recipient broadcast wrapper; disabling it does not disable the accepted connection's own send timeout.
 
 The configured timeout is a best-effort asyncio deadline, not a hard real-time guarantee. Actual wake-up timing still depends on event-loop scheduling and system load.
@@ -76,7 +87,7 @@ from `TcpReconnectSettings.jitter`:
 | `FULL` | uniform `[0, current_delay]` |
 | `EQUAL` | `current_delay / 2 + uniform[0, current_delay / 2]` |
 
-The randomness uses `random.random()` (not cryptographic). Reconnect timing
+The randomness uses `random.uniform()` (not cryptographic). Reconnect timing
 therefore has a known *distribution* given the configured settings, but the
 absolute wake-up time additionally depends on event-loop scheduling.
 
@@ -93,15 +104,15 @@ and must not be used as one.
 
 ### UDP receive/send
 
-- **Normal path (Selector loop):** A single receive or send completes in a
-  handful of microseconds of event-loop overhead on top of the kernel's
-  socket call. This is the overhead aionetx adds; absolute latency is
-  dominated by the OS network stack and the wire.
-- **Fallback path (Windows ProactorEventLoop):** When `sock_recvfrom()` /
-  `sock_sendto()` are not exposed by the loop, aionetx polls the
+- **Normal path (built-in selector and proactor loops):** aionetx awaits the
+  loop's native `sock_recvfrom()` / `sock_sendto()` methods, available since
+  Python 3.11. Latency depends on the event loop, OS network stack, and wire.
+- **Fallback path (loops without datagram awaitables):** When `sock_recvfrom()` /
+  `sock_sendto()` are not exposed as callable methods, aionetx polls the
   non-blocking socket and awaits `asyncio.sleep()` on each `BlockingIOError`
-  with exponential backoff (0.5 ms initial, 20 ms cap). Per-operation
-  worst-case wake latency approaches the 20 ms cap on a quiet socket. See
+  with exponential backoff (0.5 ms initial, 20 ms cap). The requested sleep
+  between retries approaches the 20 ms cap on a quiet socket; scheduling may
+  add further delay. See
   [`platform_notes.md`](platform_notes.md).
 
 If latency matters for your use case, measure on the target platform with

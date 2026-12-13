@@ -49,6 +49,23 @@ Shutdown behavior depends on where the stop or close request came from.
 | Spawned child from a handler | A task created while a handler is still active calls `stop()` or `close()`. | The child keeps handler-origin shutdown context while the parent handler is active. |
 | Internal shutdown path | Library-owned runtime logic starts shutdown, for example after handler-failure policy, peer close on a connection, or startup rollback. | Cleanup must converge with public callers and publish the same terminal contract. |
 
+## Starting During Shutdown
+
+An external `start()` call waits for an active `stop()` to finish before
+creating a dispatcher worker or opening resources for the next run. This also
+applies when lifecycle state already reads `STOPPED` but terminal callbacks
+and dispatcher shutdown are still finishing. TCP clients also wait for an old
+supervisor's natural shutdown to finish before starting a new supervisor.
+
+Cancelling a caller waiting to start leaves the shared shutdown running and
+creates no new runtime resources. A real failure from the shutdown being
+joined propagates to the waiting caller.
+
+Calling `start()` from an active shutdown handler, or from a child that the
+handler is awaiting, raises `NetworkRuntimeError`. Those callers cannot wait
+for shutdown while also preventing their own handler from returning. Request
+the restart from outside that active handler context after shutdown completes.
+
 ## Stop-During-State Matrix
 
 This matrix describes the expected behavior for managed component `stop()`.
@@ -77,6 +94,23 @@ events may be dropped so shutdown can finish deterministically. Completion
 barrier emission is stricter: if a barrier event is dropped during stop, its
 waiter fails instead of being treated as handled.
 
+### Startup cancellation at event barriers
+
+Startup waits for the `STARTING` handler before opening sockets or starting
+transport receive/supervisor tasks. Cancellation at that barrier depends on
+the dispatch mode:
+
+- In `INLINE`, cancellation is delivered directly to the handler running in
+  the starter's task. If the handler propagates it, startup rolls back.
+- In `BACKGROUND`, the handler runs on the worker. Cancellation of the starter
+  is remembered and re-raised after that handler returns. Repeated cancellation
+  leaves the worker's handler running. An `asyncio.wait_for(start(), ...)`
+  deadline can therefore be exceeded while the handler remains active.
+
+After cancellation propagates from this barrier, startup returns to `STOPPED`
+and releases its dispatcher. No transport socket or receive task is created at
+this barrier. Handlers should finish promptly so rollback can complete.
+
 ## Waiter and Cancellation Rules
 
 Repeated and overlapping stop or close callers converge on one owner path.
@@ -85,14 +119,26 @@ Repeated and overlapping stop or close callers converge on one owner path.
 - The owner never waits on its own waiter.
 - Cancelling one waiting caller must not cancel the shared cleanup or terminal
   publication path.
-- If a cancellation happens while an active inline handler is blocking terminal
-  publication, the cancelled caller receives `CancelledError` only after the
-  shared cleanup reaches a safe completion point.
+- If the owning caller is cancelled while an active inline handler is blocking
+  terminal publication, it receives `CancelledError` only after the
+  shared cleanup reaches a safe completion point. This applies to TCP clients,
+  TCP servers, UDP receivers, and multicast receivers.
 - Other overlapping callers can still complete successfully when cleanup
   finishes.
+- Deferred publication tasks remain owned by their component or connection.
+  An external stop or close also joins those tasks, including final cleanup
+  after a shared completion waiter has been fulfilled.
+- A task cancelled inside `async with component:` still runs normal shutdown
+  and publishes terminal events when cleanup succeeds. The task keeps its
+  cancellation; other stop callers receive the cleanup outcome.
 
 These rules keep cancellation local to the caller that was cancelled. They do
 not turn caller cancellation into component-wide shutdown cancellation.
+
+| External caller during an active INLINE handler | All managed transports |
+| --- | --- |
+| Owns shutdown and is cancelled | Waits for the handler and terminal cleanup, then raises `CancelledError`. |
+| Joins an existing owner and is cancelled before cleanup settles | Returns cancellation locally; shared cleanup continues. |
 
 ## Terminal Event Rules
 
@@ -107,6 +153,10 @@ Terminal events are the observable end of shutdown:
   managed receive endpoint is torn down
 - server stop preserves close publication for all accepted connections, not
   only the connection that triggered shutdown
+- TCP client supervision retains a detached closing connection until its close
+  event is accepted, before terminal lifecycle events or a reconnect attempt
+- in `BACKGROUND` mode, a successful direct connection `close()` can return
+  after queue acceptance; handler completion follows on the dispatcher worker
 - terminal events for a connection stream must not overlap an active handler
   for that same stream
 

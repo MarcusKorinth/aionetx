@@ -45,16 +45,19 @@ class NetworkFactory(Protocol):
         Args:
             settings: TCP client configuration.
             event_handler: Async event handler for lifecycle, data, and error events.
-            heartbeat_provider: Optional heartbeat provider used when client
-                heartbeat scheduling is enabled.
+            heartbeat_provider: Async heartbeat provider required when client
+                heartbeat scheduling is enabled. Any supplied provider is
+                validated even when scheduling is disabled.
 
         Returns:
             A transport implementing ``TcpClientProtocol``.
 
         Raises:
-            HeartbeatConfigurationError: If heartbeat is enabled but the
-                provider is missing or does not satisfy the async provider
-                contract.
+            HeartbeatConfigurationError: If heartbeat is enabled but no
+                provider was supplied.
+            TypeError: If a supplied provider lacks a callable async
+                ``create_heartbeat``, or the event handler lacks a callable
+                async ``on_event``.
         """
         raise NotImplementedError
 
@@ -70,16 +73,19 @@ class NetworkFactory(Protocol):
         Args:
             settings: TCP server listener configuration.
             event_handler: Async event handler for lifecycle, data, and error events.
-            heartbeat_provider: Optional heartbeat provider used when
-                server-side heartbeat scheduling is enabled.
+            heartbeat_provider: Async heartbeat provider required when
+                server-side heartbeat scheduling is enabled. Any supplied
+                provider is validated even when scheduling is disabled.
 
         Returns:
             A transport implementing ``TcpServerProtocol``.
 
         Raises:
-            HeartbeatConfigurationError: If heartbeat is enabled but the
-                provider is missing or does not satisfy the async provider
-                contract.
+            HeartbeatConfigurationError: If heartbeat is enabled but no
+                provider was supplied.
+            TypeError: If a supplied provider lacks a callable async
+                ``create_heartbeat``, or the event handler lacks a callable
+                async ``on_event``.
         """
         raise NotImplementedError
 
@@ -97,6 +103,9 @@ class NetworkFactory(Protocol):
 
         Returns:
             A transport implementing ``MulticastReceiverProtocol``.
+
+        Raises:
+            TypeError: If the event handler lacks a callable async ``on_event``.
         """
         raise NotImplementedError
 
@@ -114,6 +123,9 @@ class NetworkFactory(Protocol):
 
         Returns:
             A transport implementing ``UdpReceiverProtocol``.
+
+        Raises:
+            TypeError: If the event handler lacks a callable async ``on_event``.
         """
         raise NotImplementedError
 

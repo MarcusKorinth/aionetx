@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import socket
+from functools import partial
 from collections.abc import Awaitable
 from types import TracebackType
 from typing import cast
@@ -20,14 +21,10 @@ from aionetx.api.component_lifecycle_changed_event import ComponentLifecycleChan
 from aionetx.api.component_lifecycle_state import ComponentLifecycleState
 from aionetx.api.connection_protocol import ConnectionProtocol
 from aionetx.api.diagnostics import DispatcherRuntimeStats
+from aionetx.api.errors import NetworkRuntimeError
 from aionetx.api.heartbeat_provider_protocol import HeartbeatProviderProtocol
 from aionetx.api.network_event_handler_protocol import NetworkEventHandlerProtocol
 from aionetx.api.tcp_server import TcpServerProtocol, TcpServerSettings
-from aionetx.implementations.asyncio_impl._deferred_stop_completion import (
-    complete_deferred_tcp_stop,
-    schedule_deferred_stop_completion,
-    wait_for_deferred_closes,
-)
 from aionetx.implementations.asyncio_impl._tcp_server_helpers import (
     broadcast_to_connections,
     handle_accepted_client,
@@ -55,9 +52,16 @@ from aionetx.implementations.asyncio_impl.lifecycle_internal import (
     apply_stopping_transition_if_active,
     emit_lifecycle_event,
 )
+from aionetx.implementations.asyncio_impl._deferred_stop_completion import (
+    complete_deferred_tcp_stop,
+    publish_stop_event,
+    schedule_deferred_stop_completion,
+    wait_for_deferred_closes,
+)
 from aionetx.implementations.asyncio_impl.runtime_utils import (
     assert_running_on_owner_loop,
     await_future_completion_preserving_cancellation,
+    await_task_completion_preserving_cancellation,
     configure_listener_bind_socket,
     validate_heartbeat_provider,
 )
@@ -91,6 +95,8 @@ class AsyncioTcpServer(TcpServerProtocol):
         self._connection_sequence = 0
         self._state_lock = asyncio.Lock()
         self._stop_waiter: asyncio.Future[None] | None = None
+        self._stop_owner_task: asyncio.Task[object] | None = None
+        self._deferred_stop_completion_tasks: set[asyncio.Task[None]] = set()
         self._component_id = tcp_server_component_id(settings.host, settings.port)
         self._logger = logging.LoggerAdapter(
             logger, {"component": "tcp_server", "host": settings.host, "port": settings.port}
@@ -147,18 +153,48 @@ class AsyncioTcpServer(TcpServerProtocol):
         # Keep dispatcher startup and the STARTING transition in one locked
         # section so stop() cannot observe a half-started server.
         lifecycle_event: ComponentLifecycleChangedEvent | None = None
-        async with self._state_lock:
-            if self._lifecycle_state in (
-                ComponentLifecycleState.STARTING,
-                ComponentLifecycleState.RUNNING,
-            ):
-                self._logger.debug("TCP server start called while already running.")
-                return
-            self._logger.debug("Starting TCP server.")
-            self._has_started = True
-            await self._event_dispatcher.start()
-            lifecycle_event = self._apply_lifecycle_state(ComponentLifecycleState.STARTING)
-            self._notify_status_changed()
+        while True:
+            async with self._state_lock:
+                stop_waiter = self._stop_waiter
+                if stop_waiter is not None and stop_waiter.done():
+                    self._stop_waiter = None
+                    self._stop_owner_task = None
+                    stop_waiter.result()
+                    stop_waiter = None
+                if stop_waiter is None and self._lifecycle_state not in (
+                    ComponentLifecycleState.STARTING,
+                    ComponentLifecycleState.RUNNING,
+                ):
+                    stop_waiter = next(
+                        (task for task in self._deferred_stop_completion_tasks if not task.done()),
+                        None,
+                    )
+                if stop_waiter is None:
+                    if self._lifecycle_state in (
+                        ComponentLifecycleState.STARTING,
+                        ComponentLifecycleState.RUNNING,
+                    ):
+                        self._logger.debug("TCP server start called while already running.")
+                        return
+                    if self._lifecycle_state == ComponentLifecycleState.STOPPING:
+                        raise NetworkRuntimeError(
+                            "Cannot start TCP server while shutdown is in progress."
+                        )
+                    self._logger.debug("Starting TCP server.")
+                    self._has_started = True
+                    await self._event_dispatcher.start()
+                    lifecycle_event = self._apply_lifecycle_state(ComponentLifecycleState.STARTING)
+                    self._notify_status_changed()
+                    break
+                if (
+                    self._current_stop_is_handler_originated()
+                    or self._stop_owner_task is asyncio.current_task()
+                    or stop_waiter is asyncio.current_task()
+                ):
+                    raise NetworkRuntimeError(
+                        "Cannot start TCP server from its active shutdown path."
+                    )
+            await asyncio.shield(stop_waiter)
         try:
             if lifecycle_event is not None:
                 await self._event_dispatcher.emit_and_wait(
@@ -168,7 +204,7 @@ class AsyncioTcpServer(TcpServerProtocol):
             await self._rollback_failed_startup()
             raise
         startup_was_stopped = False
-        stop_waiter: asyncio.Future[None] | None = None
+        stop_waiter = None
         async with self._state_lock:
             state_after_starting: ComponentLifecycleState = self._lifecycle_state
             if state_after_starting != ComponentLifecycleState.STARTING:
@@ -230,12 +266,21 @@ class AsyncioTcpServer(TcpServerProtocol):
 
         if plan.waits_for_owner:
             if not provenance.handler_originated and plan.stop_waiter is not None:
-                await asyncio.shield(plan.stop_waiter)
+                wait_error: BaseException | None = None
+                try:
+                    await asyncio.shield(plan.stop_waiter)
+                except (Exception, asyncio.CancelledError) as error:
+                    wait_error = error
+                    raise
+                finally:
+                    if plan.stop_waiter.done():
+                        await self._await_deferred_stop_completion_tasks(first_error=wait_error)
             return
         if not plan.owns_stop:
             return
 
         stop_state = _TcpServerStopExecutionState()
+        stop_error: BaseException | None = None
         try:
             await self._execute_owned_stop(plan=plan, provenance=provenance, state=stop_state)
             if (
@@ -249,10 +294,15 @@ class AsyncioTcpServer(TcpServerProtocol):
             self._notify_status_changed()
             self._logger.debug("TCP server stopped.")
         except (Exception, asyncio.CancelledError) as error:
+            stop_error = error
             if plan.stop_waiter is not None and not plan.stop_waiter.done():
-                plan.stop_waiter.set_exception(error)
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    plan.stop_waiter.exception()
+                if isinstance(error, asyncio.CancelledError):
+                    if not stop_state.stop_waiter_completion_deferred:
+                        plan.stop_waiter.set_result(None)
+                else:
+                    plan.stop_waiter.set_exception(error)
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        plan.stop_waiter.exception()
             raise
         else:
             if plan.stop_waiter is not None and not plan.stop_waiter.done():
@@ -270,31 +320,85 @@ class AsyncioTcpServer(TcpServerProtocol):
                 async with self._state_lock:
                     if self._stop_waiter is plan.stop_waiter:
                         self._stop_waiter = None
+                        self._stop_owner_task = None
+            if not provenance.handler_originated and (
+                plan.stop_waiter is None or plan.stop_waiter.done()
+            ):
+                await self._await_deferred_stop_completion_tasks(first_error=stop_error)
+
+    def _retain_deferred_stop_completion_task(self, task: asyncio.Task[None]) -> None:
+        self._deferred_stop_completion_tasks.add(task)
+        task.add_done_callback(self._deferred_stop_completion_tasks.discard)
+
+    async def _await_deferred_stop_completion_tasks(
+        self, *, first_error: BaseException | None = None
+    ) -> None:
+        current_task = asyncio.current_task()
+        if current_task in self._deferred_stop_completion_tasks:
+            return
+        cancelled = isinstance(first_error, asyncio.CancelledError)
+        failure = None if cancelled else first_error
+        while tasks := tuple(
+            task for task in self._deferred_stop_completion_tasks if not task.done()
+        ):
+            for task in tasks:
+                try:
+                    await await_task_completion_preserving_cancellation(
+                        cast(asyncio.Task[object], task)
+                    )
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+        if failure is not None:
+            raise failure
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _plan_stop(self) -> _TcpServerStopPlan:
         """Resolve stop ownership, lifecycle transition, and owned resources."""
         plan = _TcpServerStopPlan()
+        current_task = asyncio.current_task()
         async with self._state_lock:
             self._logger.debug("Stopping TCP server.")
             if self._stop_waiter is not None:
+                if current_task is self._stop_owner_task:
+                    return plan
                 plan.stop_waiter = self._stop_waiter
+                return plan
+            if self._is_fully_stopped_locked():
                 return plan
 
             plan.stop_waiter = asyncio.get_running_loop().create_future()
             plan.owns_stop = True
             self._stop_waiter = plan.stop_waiter
+            self._stop_owner_task = current_task
             plan.server = self._server
             self._server = None
             plan.stopping_event = apply_stopping_transition_if_active(
                 get_state=lambda: self._lifecycle_state,
                 apply_transition=self._apply_lifecycle_state,
             )
-            plan.should_transition_to_stopped = plan.stopping_event is not None
+            plan.should_transition_to_stopped = (
+                self._lifecycle_state == ComponentLifecycleState.STOPPING
+            )
             plan.heartbeat_senders = tuple(self._heartbeat_senders.values())
             self._heartbeat_senders.clear()
             plan.connections = tuple(self._connections.values())
             self._connections.clear()
         return plan
+
+    def _is_fully_stopped_locked(self) -> bool:
+        """Return whether runtime state already represents a fully stopped server."""
+        return (
+            self._lifecycle_state == ComponentLifecycleState.STOPPED
+            and self._server is None
+            and not self._connections
+            and not self._heartbeat_senders
+            and not any(not task.done() for task in self._deferred_stop_completion_tasks)
+            and not self._event_dispatcher.is_running
+        )
 
     def _current_stop_is_handler_originated(self) -> bool:
         """Return whether the current task owns or inherits handler-origin context."""
@@ -331,7 +435,9 @@ class AsyncioTcpServer(TcpServerProtocol):
                 state=state, first_error=first_error
             )
         else:
-            first_error = await self._emit_stop_started_event(plan=plan, first_error=first_error)
+            first_error = await self._emit_stop_started_event(
+                plan=plan, state=state, first_error=first_error
+            )
         first_error = await self._teardown_server_stop_resources(
             plan=plan,
             provenance=provenance,
@@ -345,6 +451,14 @@ class AsyncioTcpServer(TcpServerProtocol):
                 provenance=provenance,
                 state=state,
                 stopped_event=stopped_event,
+                first_error=first_error,
+            )
+        elif not provenance.defers_terminal_events:
+            first_error = await self._finish_stop_with_dispatcher(
+                plan=plan,
+                provenance=provenance,
+                state=state,
+                stopped_event=None,
                 first_error=first_error,
             )
         elif provenance.defers_terminal_events and first_error is None:
@@ -365,12 +479,17 @@ class AsyncioTcpServer(TcpServerProtocol):
         self,
         *,
         plan: _TcpServerStopPlan,
+        state: _TcpServerStopExecutionState,
         first_error: BaseException | None,
     ) -> BaseException | None:
         """Publish the STOPPING lifecycle event when immediate publication is allowed."""
         try:
-            await self._emit_lifecycle_event(plan.stopping_event)
-        except (Exception, asyncio.CancelledError) as error:
+            await publish_stop_event(
+                self._event_dispatcher, self._emit_lifecycle_event(plan.stopping_event)
+            )
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 return error
         return first_error
@@ -385,7 +504,9 @@ class AsyncioTcpServer(TcpServerProtocol):
         try:
             await self._event_dispatcher.stop_from_handler_origin()
             state.dispatcher_stopped_from_handler_origin = True
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 return error
         return first_error
@@ -402,7 +523,9 @@ class AsyncioTcpServer(TcpServerProtocol):
         try:
             if plan.server is not None:
                 plan.server.close()
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 first_error = error
         try:
@@ -412,7 +535,9 @@ class AsyncioTcpServer(TcpServerProtocol):
                 logger=self._logger,
                 component_id=self._component_id,
             )
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 first_error = error
         try:
@@ -422,13 +547,17 @@ class AsyncioTcpServer(TcpServerProtocol):
                     provenance=provenance,
                     state=state,
                 )
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 first_error = error
         try:
             if plan.server is not None:
                 await plan.server.wait_closed()
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 first_error = error
         return first_error
@@ -482,9 +611,6 @@ class AsyncioTcpServer(TcpServerProtocol):
     ) -> BaseException | None:
         """Publish terminal stop events and stop the dispatcher when required."""
         if provenance.defers_terminal_events:
-            if provenance.active_inline_handler and isinstance(first_error, asyncio.CancelledError):
-                state.raise_cancel_after_stop_waiter = True
-                first_error = None
             if first_error is None:
                 self._schedule_deferred_stop_events(
                     plan=plan,
@@ -496,12 +622,21 @@ class AsyncioTcpServer(TcpServerProtocol):
 
         if first_error is None:
             try:
-                await self._emit_lifecycle_event(stopped_event)
-            except (Exception, asyncio.CancelledError) as error:
+                await publish_stop_event(
+                    self._event_dispatcher, self._emit_lifecycle_event(stopped_event)
+                )
+            except asyncio.CancelledError:
+                state.raise_cancel_after_stop_waiter = True
+            except Exception as error:
                 first_error = error
+        dispatcher_stop = asyncio.create_task(self._event_dispatcher.stop())
         try:
-            await self._event_dispatcher.stop()
-        except (Exception, asyncio.CancelledError) as error:
+            await await_task_completion_preserving_cancellation(
+                cast(asyncio.Task[object], dispatcher_stop)
+            )
+        except asyncio.CancelledError:
+            state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 first_error = error
         return first_error
@@ -527,13 +662,20 @@ class AsyncioTcpServer(TcpServerProtocol):
         stop_waiter: asyncio.Future[None],
         deferred_close_waiters: tuple[asyncio.Future[None], ...],
     ) -> None:
-        """Release external stop waiters after handler-originated deferred close publication."""
-
+        """Release external stop waiters after deferred close publication."""
         schedule_deferred_stop_completion(
             stop_waiter=stop_waiter,
-            complete=lambda: wait_for_deferred_closes(deferred_close_waiters),
+            complete=partial(wait_for_deferred_closes, deferred_close_waiters),
             clear_waiter=self._clear_stop_waiter_if_current,
+            retain_task=self._retain_deferred_stop_completion_task,
         )
+
+    async def _clear_stop_waiter_if_current(self, stop_waiter: asyncio.Future[None] | None) -> None:
+        """Clear the shared stop waiter and owner when the caller still owns it."""
+        async with self._state_lock:
+            if self._stop_waiter is stop_waiter:
+                self._stop_waiter = None
+                self._stop_owner_task = None
 
     def _complete_stop_waiter_after_deferred_stop_events(
         self,
@@ -544,10 +686,10 @@ class AsyncioTcpServer(TcpServerProtocol):
         deferred_close_waiters: tuple[asyncio.Future[None], ...],
     ) -> None:
         """Publish terminal stop events after a handler-originated stop unwinds."""
-
         schedule_deferred_stop_completion(
             stop_waiter=stop_waiter,
-            complete=lambda: complete_deferred_tcp_stop(
+            complete=partial(
+                complete_deferred_tcp_stop,
                 dispatcher=self._event_dispatcher,
                 publish_lifecycle_event=self._emit_lifecycle_event,
                 stopping_event=stopping_event,
@@ -555,13 +697,8 @@ class AsyncioTcpServer(TcpServerProtocol):
                 deferred_close_waiters=deferred_close_waiters,
             ),
             clear_waiter=self._clear_stop_waiter_if_current,
+            retain_task=self._retain_deferred_stop_completion_task,
         )
-
-    async def _clear_stop_waiter_if_current(self, stop_waiter: asyncio.Future[None] | None) -> None:
-        """Clear the shared stop waiter when the caller still owns it."""
-        async with self._state_lock:
-            if self._stop_waiter is stop_waiter:
-                self._stop_waiter = None
 
     async def _pending_deferred_close_waiters(
         self, connections: tuple[AsyncioTcpConnection, ...]
@@ -572,10 +709,8 @@ class AsyncioTcpServer(TcpServerProtocol):
             get_waiter = getattr(connection, "_pending_deferred_close_waiter", None)
             if get_waiter is None:
                 continue
-            if waiter := get_waiter():
-                waiters.append(waiter)
-                continue
-            if (
+            waiter = get_waiter()
+            if waiter is None and (
                 not connection._closed_event_published
                 and (
                     self._event_dispatcher.has_active_handler_context(connection.connection_id)
@@ -583,8 +718,12 @@ class AsyncioTcpServer(TcpServerProtocol):
                         connection.connection_id
                     )
                 )
-                and (waiter := await connection._ensure_deferred_close_publication_waiter())
             ):
+                waiter = await connection._ensure_deferred_close_publication_waiter()
+            publisher = getattr(connection, "_deferred_close_publish_task", None)
+            if publisher is not None:
+                self._retain_deferred_stop_completion_task(publisher)
+            if waiter is not None:
                 waiters.append(waiter)
         return tuple(waiters)
 
@@ -610,7 +749,7 @@ class AsyncioTcpServer(TcpServerProtocol):
 
         Raises:
             ValueError: ``poll_interval_seconds`` <= 0.
-            ConnectionError: Server stopped before reaching RUNNING.
+            ConnectionError: Server has never started or stopped before RUNNING.
             asyncio.TimeoutError: ``timeout_seconds`` elapsed first.
         """
         self._assert_owner_loop()
@@ -633,6 +772,8 @@ class AsyncioTcpServer(TcpServerProtocol):
     async def broadcast(self, data: BytesLike) -> None:
         """Send data to all live clients; per-connection failures are best-effort."""
         self._assert_owner_loop()
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("broadcast expects bytes-like data.")
         await broadcast_to_connections(
             connections=tuple(self._connections.values()),
             data=data,

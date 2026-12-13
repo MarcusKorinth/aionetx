@@ -1,10 +1,11 @@
-"""Shared completion sequencing and waiter settlement for deferred transport stops."""
+"""Shared task ownership and waiter settlement for deferred transport stops."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, cast
 
 from aionetx.api.component_lifecycle_changed_event import ComponentLifecycleChangedEvent
 from aionetx.implementations.asyncio_impl.event_dispatcher import AsyncioEventDispatcher
@@ -18,8 +19,9 @@ def schedule_deferred_stop_completion(
     stop_waiter: asyncio.Future[None] | None,
     complete: Callable[[], Awaitable[None]],
     clear_waiter: Callable[[asyncio.Future[None] | None], Awaitable[None]],
+    retain_task: Callable[[asyncio.Task[None]], None],
 ) -> None:
-    """Settle the shared stop waiter after deferred publication and clear its owner."""
+    """Retain deferred cleanup until its waiter and owner registry have settled."""
 
     async def _complete() -> None:
         try:
@@ -35,12 +37,23 @@ def schedule_deferred_stop_completion(
         finally:
             await clear_waiter(stop_waiter)
 
-    _ = asyncio.create_task(_complete())
+    retain_task(asyncio.create_task(_complete(), name="aionetx-deferred-stop-completion"))
 
 
 async def wait_for_deferred_closes(waiters: tuple[asyncio.Future[None], ...]) -> None:
     """Wait for close publication without passing cancellation into shared waiters."""
     await asyncio.gather(*(asyncio.shield(waiter) for waiter in waiters))
+
+
+async def publish_stop_event(
+    dispatcher: AsyncioEventDispatcher, publication: Coroutine[Any, Any, None]
+) -> None:
+    """Preserve queued stop publication while retaining inline cancellation."""
+    if dispatcher.current_task_would_deliver_inline():
+        await publication
+        return
+    task = asyncio.create_task(publication)
+    await await_task_completion_preserving_cancellation(cast(asyncio.Task[object], task))
 
 
 async def complete_deferred_tcp_stop(

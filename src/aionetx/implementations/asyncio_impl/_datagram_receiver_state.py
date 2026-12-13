@@ -110,3 +110,4 @@ class DatagramStopExecutionState:
 
     deferred_close_waiter: asyncio.Future[None] | None = None
     stop_waiter_completion_deferred: bool = False
+    raise_cancel_after_stop_waiter: bool = False

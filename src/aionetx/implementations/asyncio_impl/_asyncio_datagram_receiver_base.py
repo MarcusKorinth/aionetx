@@ -22,6 +22,7 @@ from aionetx.api.connection_metadata import ConnectionMetadata
 from aionetx.api.connection_lifecycle import ConnectionState
 from aionetx.api.connection_events import ConnectionClosedEvent, ConnectionOpenedEvent
 from aionetx.api.diagnostics import DispatcherRuntimeStats
+from aionetx.api.errors import NetworkRuntimeError
 from aionetx.api.network_error_event import NetworkErrorEvent
 from aionetx.implementations.asyncio_impl._datagram_receiver_state import (
     DatagramRuntimeState as _DatagramRuntimeState,
@@ -31,6 +32,7 @@ from aionetx.implementations.asyncio_impl._datagram_receiver_state import (
     SocketCleanup,
 )
 from aionetx.implementations.asyncio_impl._deferred_stop_completion import (
+    publish_stop_event,
     schedule_deferred_stop_completion,
 )
 from aionetx.implementations.asyncio_impl.event_dispatcher import AsyncioEventDispatcher
@@ -43,6 +45,7 @@ from aionetx.implementations.asyncio_impl.runtime_utils import (
     WarningRateLimiter,
     assert_running_on_owner_loop,
     await_coroutine_completion_preserving_cancellation,
+    await_future_completion_preserving_cancellation,
     await_task_completion_preserving_cancellation,
 )
 
@@ -77,6 +80,7 @@ class _AsyncioDatagramReceiverBase:
         self._event_dispatcher = event_dispatcher
 
         self._runtime = _DatagramRuntimeState()
+        self._deferred_stop_completion_tasks: set[asyncio.Task[None]] = set()
         self._lifecycle_publisher = LifecycleTransitionPublisher(
             component_name=connection_id,
             resource_id=connection_id,
@@ -235,6 +239,12 @@ class _AsyncioDatagramReceiverBase:
             deferred  : tear down resources first, stop handler-origin dispatch,
                         then publish terminal events after active handlers unwind
         """
+        if (
+            self._lifecycle_state == ComponentLifecycleState.STOPPED
+            and self._runtime.stop_waiter is None
+            and not self._capture_stop_provenance().has_handler_provenance
+        ):
+            await self._await_deferred_stop_completion_tasks()
         snapshot = await self._plan_stop_snapshot()
         provenance = self._capture_stop_provenance()
         if snapshot.waits_for_owner:
@@ -243,11 +253,21 @@ class _AsyncioDatagramReceiverBase:
             # Non-owner stop callers observe the active owner stop path instead
             # of planning another teardown. shield() prevents caller
             # cancellation from cancelling the shared owner waiter.
-            await asyncio.shield(cast("asyncio.Future[None]", snapshot.stop_waiter))
+            wait_error: BaseException | None = None
+            waiter = cast("asyncio.Future[None]", snapshot.stop_waiter)
+            try:
+                await asyncio.shield(waiter)
+            except (Exception, asyncio.CancelledError) as error:
+                wait_error = error
+                raise
+            finally:
+                if waiter.done():
+                    await self._await_deferred_stop_completion_tasks(first_error=wait_error)
             return
 
         stop_waiter = snapshot.stop_waiter if snapshot.owns_stop else None
         stop_state = _DatagramStopExecutionState()
+        stop_error: BaseException | None = None
         try:
             await self._execute_stop_path(
                 snapshot=snapshot,
@@ -256,7 +276,10 @@ class _AsyncioDatagramReceiverBase:
                 stop_waiter=stop_waiter,
                 socket_cleanup=socket_cleanup,
             )
+            if stop_state.raise_cancel_after_stop_waiter:
+                raise asyncio.CancelledError
         except (Exception, asyncio.CancelledError) as error:
+            stop_error = error
             self._fail_stop_waiter_if_needed(stop_waiter, stop_state, error)
             raise
         else:
@@ -267,6 +290,40 @@ class _AsyncioDatagramReceiverBase:
         finally:
             if stop_waiter is not None and not stop_state.stop_waiter_completion_deferred:
                 await self._clear_stop_waiter_if_current(stop_waiter)
+            if not provenance.has_handler_provenance and (
+                stop_waiter is None or stop_waiter.done()
+            ):
+                await self._await_deferred_stop_completion_tasks(first_error=stop_error)
+
+    def _retain_deferred_stop_completion_task(self, task: asyncio.Task[None]) -> None:
+        self._deferred_stop_completion_tasks.add(task)
+        task.add_done_callback(self._deferred_stop_completion_tasks.discard)
+
+    async def _await_deferred_stop_completion_tasks(
+        self, *, first_error: BaseException | None = None
+    ) -> None:
+        current_task = asyncio.current_task()
+        if current_task in self._deferred_stop_completion_tasks:
+            return
+        cancelled = isinstance(first_error, asyncio.CancelledError)
+        failure = None if cancelled else first_error
+        while tasks := tuple(
+            task for task in self._deferred_stop_completion_tasks if not task.done()
+        ):
+            for task in tasks:
+                try:
+                    await await_task_completion_preserving_cancellation(
+                        cast(asyncio.Task[object], task)
+                    )
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+        if failure is not None:
+            raise failure
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _capture_stop_provenance(self) -> _DatagramStopProvenance:
         """Capture handler-origin facts for the current stop caller."""
@@ -308,7 +365,7 @@ class _AsyncioDatagramReceiverBase:
                 socket_cleanup=socket_cleanup,
             )
             if provenance.active_inline_handler and stop_waiter is not None:
-                await asyncio.shield(stop_waiter)
+                await await_future_completion_preserving_cancellation(stop_waiter)
             return
 
         await self._run_ordinary_stop_path(
@@ -333,11 +390,14 @@ class _AsyncioDatagramReceiverBase:
             snapshot.cancel_task = False
         first_error = await self._teardown_datagram_stop_resources(
             snapshot=snapshot,
+            stop_state=stop_state,
             socket_cleanup=socket_cleanup,
             first_error=first_error,
         )
         if first_error is None:
-            first_error = await self._stop_dispatcher_from_handler_origin(first_error=first_error)
+            first_error = await self._stop_dispatcher_from_handler_origin(
+                stop_state=stop_state, first_error=first_error
+            )
         if first_error is None:
             self._schedule_deferred_stop_events(
                 stop_waiter=stop_waiter,
@@ -358,10 +418,11 @@ class _AsyncioDatagramReceiverBase:
         """Run the ordinary stop path that publishes terminal events inline."""
         first_error: BaseException | None = None
         first_error = await self._emit_stop_started_event(
-            snapshot=snapshot, first_error=first_error
+            snapshot=snapshot, stop_state=stop_state, first_error=first_error
         )
         first_error = await self._teardown_datagram_stop_resources(
             snapshot=snapshot,
+            stop_state=stop_state,
             socket_cleanup=socket_cleanup,
             first_error=first_error,
         )
@@ -373,6 +434,7 @@ class _AsyncioDatagramReceiverBase:
             )
         first_error = await self._finish_stop_with_dispatcher(
             snapshot=snapshot,
+            stop_state=stop_state,
             first_error=first_error,
         )
         if first_error is not None:
@@ -382,12 +444,17 @@ class _AsyncioDatagramReceiverBase:
         self,
         *,
         snapshot: _DatagramStopSnapshot,
+        stop_state: _DatagramStopExecutionState,
         first_error: BaseException | None,
     ) -> BaseException | None:
         """Publish the STOPPING lifecycle event when immediate publication is allowed."""
         try:
-            await self._publish_stopping_transition(snapshot)
-        except (Exception, asyncio.CancelledError) as error:
+            await publish_stop_event(
+                self._event_dispatcher, self._publish_stopping_transition(snapshot)
+            )
+        except asyncio.CancelledError:
+            stop_state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 return error
         return first_error
@@ -396,13 +463,16 @@ class _AsyncioDatagramReceiverBase:
         self,
         *,
         snapshot: _DatagramStopSnapshot,
+        stop_state: _DatagramStopExecutionState,
         socket_cleanup: SocketCleanup | None,
         first_error: BaseException | None,
     ) -> BaseException | None:
         """Cancel the receive task and close the socket while preserving first error."""
         try:
             await self._teardown_stop_resources(snapshot=snapshot, socket_cleanup=socket_cleanup)
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            stop_state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 return error
         return first_error
@@ -410,12 +480,15 @@ class _AsyncioDatagramReceiverBase:
     async def _stop_dispatcher_from_handler_origin(
         self,
         *,
+        stop_state: _DatagramStopExecutionState,
         first_error: BaseException | None,
     ) -> BaseException | None:
         """Stop the dispatcher through its handler-origin path for deferred stops."""
         try:
             await self._event_dispatcher.stop_from_handler_origin()
-        except (Exception, asyncio.CancelledError) as error:
+        except asyncio.CancelledError:
+            stop_state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
             if first_error is None:
                 return error
         return first_error
@@ -429,10 +502,23 @@ class _AsyncioDatagramReceiverBase:
     ) -> BaseException | None:
         """Publish or await stop-time close publication when needed."""
         try:
-            _, stop_state.deferred_close_waiter = await self._publish_closed_event_if_needed(
-                snapshot
-            )
-        except (Exception, asyncio.CancelledError) as error:
+            if self._event_dispatcher.current_task_would_deliver_inline():
+                _, stop_state.deferred_close_waiter = await self._publish_closed_event_if_needed(
+                    snapshot
+                )
+            else:
+                publication = asyncio.create_task(self._publish_closed_event_if_needed(snapshot))
+                try:
+                    await await_task_completion_preserving_cancellation(
+                        cast(asyncio.Task[object], publication)
+                    )
+                except asyncio.CancelledError:
+                    stop_state.raise_cancel_after_stop_waiter = True
+                _, stop_state.deferred_close_waiter = publication.result()
+        except asyncio.CancelledError:
+            stop_state.raise_cancel_after_stop_waiter = True
+            return None
+        except Exception as error:
             return error
         if stop_state.deferred_close_waiter is None:
             return None
@@ -454,14 +540,31 @@ class _AsyncioDatagramReceiverBase:
         self,
         *,
         snapshot: _DatagramStopSnapshot,
+        stop_state: _DatagramStopExecutionState,
         first_error: BaseException | None,
     ) -> BaseException | None:
         """Publish final STOPPED and stop the dispatcher, preserving first error."""
-        await self._publish_stopped_transition_if_needed(snapshot, emit_event=first_error is None)
+        try:
+            await publish_stop_event(
+                self._event_dispatcher,
+                self._publish_stopped_transition_if_needed(
+                    snapshot, emit_event=first_error is None
+                ),
+            )
+        except asyncio.CancelledError:
+            stop_state.raise_cancel_after_stop_waiter = True
+        except Exception as error:
+            if first_error is None:
+                first_error = error
         if snapshot.stop_dispatcher:
+            dispatcher_stop = asyncio.create_task(self._event_dispatcher.stop())
             try:
-                await self._event_dispatcher.stop()
-            except (Exception, asyncio.CancelledError) as error:
+                await await_task_completion_preserving_cancellation(
+                    cast(asyncio.Task[object], dispatcher_stop)
+                )
+            except asyncio.CancelledError:
+                stop_state.raise_cancel_after_stop_waiter = True
+            except Exception as error:
                 if first_error is None:
                     return error
         return first_error
@@ -485,6 +588,9 @@ class _AsyncioDatagramReceiverBase:
     ) -> None:
         """Fail the shared stop waiter unless its completion was delegated."""
         if stop_waiter is None or stop_waiter.done() or stop_state.stop_waiter_completion_deferred:
+            return
+        if isinstance(error, asyncio.CancelledError):
+            stop_waiter.set_result(None)
             return
         stop_waiter.set_exception(error)
         # Mark the exception as retrieved so failed owner stops do not leave an
@@ -546,6 +652,7 @@ class _AsyncioDatagramReceiverBase:
             stop_waiter=stop_waiter,
             complete=_publish_terminal_events,
             clear_waiter=self._clear_stop_waiter_if_current,
+            retain_task=self._retain_deferred_stop_completion_task,
         )
 
     def _complete_stop_waiter_after_deferred_stop_events(
@@ -592,6 +699,7 @@ class _AsyncioDatagramReceiverBase:
             stop_waiter=stop_waiter,
             complete=_publish_terminal_events,
             clear_waiter=self._clear_stop_waiter_if_current,
+            retain_task=self._retain_deferred_stop_completion_task,
         )
 
     async def _plan_stop_snapshot(self) -> _DatagramStopSnapshot:
@@ -708,6 +816,9 @@ class _AsyncioDatagramReceiverBase:
                         self._publish_deferred_close_after_handler_origin_expires(),
                         name=f"{self._connection_id}-deferred-close-publisher",
                     )
+                    self._retain_deferred_stop_completion_task(
+                        self._runtime.deferred_close_publish_task
+                    )
             if handler_origin_in_flight or inherited_handler_origin:
                 return True, None
             return True, self._runtime.deferred_close_event_waiter
@@ -774,6 +885,7 @@ class _AsyncioDatagramReceiverBase:
             not self._running
             and self._socket is None
             and self._lifecycle_state == ComponentLifecycleState.STOPPED
+            and not any(not task.done() for task in self._deferred_stop_completion_tasks)
         )
 
     async def _teardown_stop_resources(
@@ -863,19 +975,47 @@ class _AsyncioDatagramReceiverBase:
             bool: ``True`` when the caller should continue with socket setup.
         """
         starting_event: ComponentLifecycleChangedEvent | None = None
-        async with self._state_lock:
-            if self._lifecycle_state in (
-                ComponentLifecycleState.STARTING,
-                ComponentLifecycleState.RUNNING,
-            ):
-                self._logger.debug(
-                    "%s receiver start called while already running.", self._receiver_name
-                )
-                return False
-            # Keep dispatcher startup and the STARTING transition in one locked
-            # section so stop() cannot observe a half-started receiver.
-            await self._event_dispatcher.start()
-            starting_event = self._apply_lifecycle_state(ComponentLifecycleState.STARTING)
+        while True:
+            async with self._state_lock:
+                stop_waiter = self._runtime.stop_waiter
+                if stop_waiter is not None and stop_waiter.done():
+                    self._runtime.stop_waiter = None
+                    self._runtime.stop_owner_task = None
+                    stop_waiter.result()
+                    stop_waiter = None
+                if stop_waiter is None and self._lifecycle_state not in (
+                    ComponentLifecycleState.STARTING,
+                    ComponentLifecycleState.RUNNING,
+                ):
+                    stop_waiter = next(
+                        (task for task in self._deferred_stop_completion_tasks if not task.done()),
+                        None,
+                    )
+                if stop_waiter is None:
+                    if self._lifecycle_state in (
+                        ComponentLifecycleState.STARTING,
+                        ComponentLifecycleState.RUNNING,
+                    ):
+                        self._logger.debug(
+                            "%s receiver start called while already running.", self._receiver_name
+                        )
+                        return False
+                    if self._lifecycle_state == ComponentLifecycleState.STOPPING:
+                        raise NetworkRuntimeError(
+                            f"Cannot start {self._receiver_name} receiver while shutdown is in progress."
+                        )
+                    await self._event_dispatcher.start()
+                    starting_event = self._apply_lifecycle_state(ComponentLifecycleState.STARTING)
+                    break
+                if (
+                    self._capture_stop_provenance().has_handler_provenance
+                    or stop_waiter is asyncio.current_task()
+                    or self._runtime.stop_owner_task is asyncio.current_task()
+                ):
+                    raise NetworkRuntimeError(
+                        f"Cannot start {self._receiver_name} receiver from its active shutdown path."
+                    )
+            await asyncio.shield(stop_waiter)
         try:
             if starting_event is not None:
                 await self._event_dispatcher.emit_and_wait(
@@ -925,10 +1065,10 @@ class _AsyncioDatagramReceiverBase:
                     drop_on_backpressure=False,
                 )
             except (Exception, asyncio.CancelledError):
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await self._publish_deferred_close_after_opened_event_preserving_cancellation()
                 if self._runtime.opening_event_task is opening_task:
                     self._runtime.opening_event_task = None
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._publish_deferred_close_after_opened_event_preserving_cancellation()
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await self._stop_datagram_receiver(socket_cleanup=self._cleanup_socket)
                 raise

@@ -53,11 +53,19 @@ class AsyncioNetworkFactory(NetworkFactory):
         Args:
             settings: TCP client configuration.
             event_handler: Async event handler for lifecycle, data, and error events.
-            heartbeat_provider: Optional heartbeat provider used when client
-                heartbeat scheduling is enabled.
+            heartbeat_provider: Async heartbeat provider required when client
+                heartbeat scheduling is enabled. Any supplied provider is
+                validated even when scheduling is disabled.
 
         Returns:
             A transport implementing ``TcpClientProtocol``.
+
+        Raises:
+            HeartbeatConfigurationError: If heartbeat is enabled but no
+                provider was supplied.
+            TypeError: If a supplied provider lacks a callable async
+                ``create_heartbeat``, or the event handler lacks a callable
+                async ``on_event``.
         """
         validate_heartbeat_provider(
             heartbeat_settings=settings.heartbeat,
@@ -81,11 +89,19 @@ class AsyncioNetworkFactory(NetworkFactory):
         Args:
             settings: TCP server configuration.
             event_handler: Async event handler for lifecycle, data, and error events.
-            heartbeat_provider: Optional heartbeat provider used when server
-                heartbeat scheduling is enabled.
+            heartbeat_provider: Async heartbeat provider required when server
+                heartbeat scheduling is enabled. Any supplied provider is
+                validated even when scheduling is disabled.
 
         Returns:
             A transport implementing ``TcpServerProtocol``.
+
+        Raises:
+            HeartbeatConfigurationError: If heartbeat is enabled but no
+                provider was supplied.
+            TypeError: If a supplied provider lacks a callable async
+                ``create_heartbeat``, or the event handler lacks a callable
+                async ``on_event``.
         """
         validate_heartbeat_provider(
             heartbeat_settings=settings.heartbeat,
@@ -111,6 +127,9 @@ class AsyncioNetworkFactory(NetworkFactory):
 
         Returns:
             A transport implementing ``MulticastReceiverProtocol``.
+
+        Raises:
+            TypeError: If the event handler lacks a callable async ``on_event``.
         """
         return AsyncioMulticastReceiver(settings=settings, event_handler=event_handler)
 
@@ -128,6 +147,9 @@ class AsyncioNetworkFactory(NetworkFactory):
 
         Returns:
             A transport implementing ``UdpReceiverProtocol``.
+
+        Raises:
+            TypeError: If the event handler lacks a callable async ``on_event``.
         """
         return AsyncioUdpReceiver(settings=settings, event_handler=event_handler)
 

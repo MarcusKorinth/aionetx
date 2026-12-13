@@ -167,8 +167,12 @@ async def wait_until_client_connected(
         connection = get_connection()
         if connection is not None and connection.is_connected:
             return connection
-        if get_lifecycle_state() == ComponentLifecycleState.STOPPED and get_has_started():
-            raise ConnectionError(f"TCP client for {host}:{port} is stopped.")
+        if get_lifecycle_state() == ComponentLifecycleState.STOPPED:
+            if not get_has_started():
+                raise ConnectionError(f"TCP client for {host}:{port} has not been started.")
+            raise ConnectionError(
+                f"TCP client for {host}:{port} is stopped."
+            ) from get_last_connect_error()
         last_error = get_last_connect_error()
         if last_error is not None and (
             not get_reconnect_enabled() or get_lifecycle_state() == ComponentLifecycleState.STOPPED

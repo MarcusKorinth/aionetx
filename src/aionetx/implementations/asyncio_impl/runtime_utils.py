@@ -15,7 +15,7 @@ import socket
 import sys
 import time
 from collections.abc import Coroutine
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from aionetx.api.heartbeat import TcpHeartbeatSettings
 from aionetx.api.errors import HeartbeatConfigurationError
@@ -27,7 +27,6 @@ from aionetx.api.tcp_reconnect_settings import TcpReconnectSettings
 _HEARTBEAT_PROVIDER_REQUIRED_MESSAGE = (
     "Heartbeat is enabled but no heartbeat_provider was supplied."
 )
-
 _ResultT = TypeVar("_ResultT")
 
 
@@ -159,13 +158,14 @@ async def await_task_completion_preserving_cancellation(task: asyncio.Task[objec
     enough for the shielded child task to settle and is then re-raised.
     """
     caller_cancelled = False
+    current_task = asyncio.current_task()
+    initial_cancellations = current_task.cancelling() if current_task is not None else 0
     while True:
         try:
             _ = await asyncio.shield(task)
             break
         except asyncio.CancelledError:
-            current_task = asyncio.current_task()
-            if current_task is not None and current_task.cancelling():
+            if current_task is not None and current_task.cancelling() > initial_cancellations:
                 caller_cancelled = True
                 # Keep awaiting the shielded child task so repeated caller
                 # cancellations cannot detach the internal cleanup task.
@@ -174,7 +174,12 @@ async def await_task_completion_preserving_cancellation(task: asyncio.Task[objec
                 continue
             if task.done() and task.cancelled():
                 break
-            break
+            caller_cancelled = True
+            if task.done():
+                task.result()
+                break
+    if not task.cancelled():
+        task.result()
     if caller_cancelled:
         raise asyncio.CancelledError
 
@@ -184,24 +189,8 @@ async def await_coroutine_completion_preserving_cancellation(
 ) -> _ResultT:
     """Run publication to completion, preserving its result and caller cancellation."""
     task = asyncio.create_task(coroutine)
-    caller_cancelled = False
-    try:
-        while True:
-            try:
-                result = await asyncio.shield(task)
-                break
-            except asyncio.CancelledError:
-                caller_cancelled = True
-                if task.done():
-                    task.result()
-                    break
-                continue
-    finally:
-        if caller_cancelled and not task.done():
-            _ = await asyncio.shield(task)
-    if caller_cancelled:
-        raise asyncio.CancelledError
-    return result
+    await await_task_completion_preserving_cancellation(cast(asyncio.Task[object], task))
+    return task.result()
 
 
 async def await_future_completion_preserving_cancellation(
@@ -262,11 +251,15 @@ def validate_heartbeat_provider(
     heartbeat_provider: HeartbeatProviderProtocol | None,
 ) -> None:
     """
-    Validate that heartbeat configuration and provider presence agree.
+    Validate required provider presence and its async create_heartbeat callable.
+
+    Any supplied provider is checked even when heartbeat scheduling is disabled.
 
     Raises:
         HeartbeatConfigurationError: If heartbeat is enabled but no provider
             was supplied.
+        TypeError: If a supplied provider has no callable ``create_heartbeat``
+            or that callable is not async.
     """
     if heartbeat_settings.enabled and heartbeat_provider is None:
         raise HeartbeatConfigurationError(_HEARTBEAT_PROVIDER_REQUIRED_MESSAGE)
