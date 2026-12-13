@@ -15,8 +15,8 @@ class DispatcherRuntimeStats:
     """
     Point-in-time dispatcher diagnostics for one managed transport.
 
-    The snapshot is cumulative since the owning transport was constructed,
-    except queue depth values, which describe the queue at snapshot time.
+    Counters and queue_peak are cumulative since the owning transport was
+    constructed. queue_depth and worker_failed describe the current runtime.
 
     Attributes:
         emit_calls_total: Total number of event emission attempts observed.
@@ -32,6 +32,9 @@ class DispatcherRuntimeStats:
             when their resource closes during terminal cleanup.
         queue_depth: Current queued event count.
         queue_peak: Highest queued event count observed so far.
+        worker_failed: Whether the background worker failed during its current
+            run. Cleared when an explicit start creates the next worker; stop
+            does not clear a recorded failure.
     """
 
     emit_calls_total: int
@@ -44,6 +47,7 @@ class DispatcherRuntimeStats:
     dropped_stop_phase_total: int
     queue_depth: int
     queue_peak: int
+    worker_failed: bool = False
 
 
 __all__ = ("DispatcherRuntimeStats",)

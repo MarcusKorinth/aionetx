@@ -463,6 +463,8 @@ The public counters make drop causes explicit at runtime:
 - shutdown and terminal cleanup drops are tracked separately from overload drops
 - dispatcher runtime stats include enqueue volume, handler dispatch attempts,
   handler failures, inline fallback count, and queue depth peak/current snapshots
+- `worker_failed` records a failed background worker until explicit restart;
+  ordinary background emissions then raise with the original error as cause
 
 Use those diagnostics to distinguish overload tuning problems from intentional
 deterministic-shutdown cutoffs.

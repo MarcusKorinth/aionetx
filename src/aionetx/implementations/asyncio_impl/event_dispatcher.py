@@ -70,6 +70,8 @@ class AsyncioEventDispatcher:
     - Before ``start()`` creates the worker task, ``emit()`` falls back to
       inline delivery in the caller task.
     - After ``start()``, ``emit()`` enqueues to the worker task.
+    - Worker failure is retained and rejects normal background emission until
+      an explicit ``start()`` creates the next worker.
     - Once ``stop()`` begins, new BACKGROUND-mode emits are intentionally
       ignored so blocked producers can exit promptly and shutdown can complete.
 
@@ -111,6 +113,7 @@ class AsyncioEventDispatcher:
         self._stop_policy_enabled = stop_policy.enabled
         self._stop_component_callback = stop_policy.callback
         self._worker_task: asyncio.Task[None] | None = None
+        self._worker_error: BaseException | None = None
         self._queue: deque[QueuedEvent] = deque()
         self._queue_not_empty = asyncio.Condition()
         self._queue_not_full = asyncio.Condition()
@@ -139,6 +142,10 @@ class AsyncioEventDispatcher:
 
     def _accepting_background_events(self) -> bool:
         return not self._stopping
+
+    def _raise_if_worker_failed(self) -> None:
+        if self._worker_error is not None:
+            raise RuntimeError("Background event dispatcher worker failed.") from self._worker_error
 
     @property
     def stop_policy(self) -> DispatcherStopPolicy:
@@ -183,6 +190,7 @@ class AsyncioEventDispatcher:
             dropped_stop_phase_total=self._dropped_stop_phase_total,
             queue_depth=len(self._queue),
             queue_peak=self._queue_peak,
+            worker_failed=self._worker_error is not None,
         )
 
     async def start(self) -> None:
@@ -191,8 +199,21 @@ class AsyncioEventDispatcher:
             return
         if self._has_background_worker():
             return
+        self._worker_error = None
         self._stopping = False
         self._worker_task = asyncio.create_task(self._run(), name="event-dispatcher")
+        self._worker_task.add_done_callback(self._report_worker_result)
+
+    def _report_worker_result(self, task: asyncio.Task[None]) -> None:
+        """Retrieve worker failures even when no stop caller is awaiting the task."""
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            self._logger.error(
+                "Background event dispatcher worker failed.",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def stop(self) -> None:
         """
@@ -226,7 +247,7 @@ class AsyncioEventDispatcher:
         with self._stop_await_bypass_context():
             await self.stop()
 
-    async def emit(self, event: NetworkEvent) -> None:
+    async def emit(self, event: NetworkEvent, *, require_acceptance: bool = False) -> None:
         """
         Emit an event according to configured dispatch mode.
 
@@ -234,6 +255,7 @@ class AsyncioEventDispatcher:
         dispatcher contract:
         - before worker start: deliver inline in the caller task;
         - steady-state (worker running): enqueue for worker delivery;
+        - after worker failure: raise with the original failure as cause;
         - after stop begins: ignore new emits.
         - ``emit()`` in BACKGROUND does not await handler completion; it may
           return while handler work is still in flight on the worker task.
@@ -241,6 +263,9 @@ class AsyncioEventDispatcher:
         Arguments:
             event (NetworkEvent): Event instance to deliver according to the
                 configured dispatch mode.
+            require_acceptance: Protect this event from overload drops and raise
+                ``RuntimeError`` if shutdown rejects it. This still returns on
+                queue acceptance rather than handler completion in BACKGROUND.
         """
         self._emit_calls_total += 1
         if self._delivery.dispatch_mode == EventDispatchMode.INLINE:
@@ -250,8 +275,11 @@ class AsyncioEventDispatcher:
             self._inline_fallback_total += 1
             await self._emit_now(event)
             return
+        self._raise_if_worker_failed()
         if not self._accepting_background_events():
             self._record_stop_phase_drop(event)
+            if require_acceptance:
+                raise RuntimeError("Queued event was dropped because dispatcher stopped.")
             return
         if self.current_task_is_worker():
             self._inline_fallback_total += 1
@@ -261,7 +289,11 @@ class AsyncioEventDispatcher:
             self._inline_fallback_total += 1
             await self._emit_now(event)
             return
-        await self._enqueue(QueuedEvent(event=event))
+        accepted = await self._enqueue(
+            QueuedEvent(event=event, drop_on_backpressure=not require_acceptance)
+        )
+        if require_acceptance and not accepted:
+            raise RuntimeError("Queued event was dropped because dispatcher stopped.")
 
     async def emit_and_wait(
         self, event: NetworkEvent, *, drop_on_backpressure: bool = True
@@ -273,6 +305,11 @@ class AsyncioEventDispatcher:
         queue acceptance, while giving lifecycle-sensitive transports a narrow
         internal hook for event-completion barriers.
 
+        While waiting for a queued BACKGROUND handler, caller cancellation
+        is deferred until that handler returns. Repeated cancellation does not
+        cancel the worker's handler. INLINE delivery runs the handler in the
+        caller task, so cancellation is delivered directly to that handler.
+
         In BACKGROUND mode, shutdown drop semantics intentionally differ from
         ``emit()``. If dispatcher stop has already started, this records a
         stop-phase drop and raises ``RuntimeError`` instead of returning. If a
@@ -280,6 +317,9 @@ class AsyncioEventDispatcher:
         its waiter is completed with ``RuntimeError``. This prevents
         completion-sensitive lifecycle publication from silently treating a
         discarded event as handled.
+
+        After worker failure, normal background emission raises ``RuntimeError``
+        with the worker error as its cause until explicitly restarted.
         """
         self._emit_calls_total += 1
         if self._delivery.dispatch_mode == EventDispatchMode.INLINE:
@@ -289,6 +329,7 @@ class AsyncioEventDispatcher:
             self._inline_fallback_total += 1
             await self._emit_now(event)
             return
+        self._raise_if_worker_failed()
         if not self._accepting_background_events():
             self._record_stop_phase_drop(event)
             raise RuntimeError("Queued event was dropped because dispatcher stopped.")
@@ -304,13 +345,20 @@ class AsyncioEventDispatcher:
         worker_task = cast(asyncio.Task[None], self._worker_task)
         loop = current_task.get_loop() if current_task is not None else worker_task.get_loop()
         handled = loop.create_future()
-        await self._enqueue(
-            QueuedEvent(
-                event=event,
-                handled=handled,
-                drop_on_backpressure=drop_on_backpressure,
+        try:
+            await self._enqueue(
+                QueuedEvent(
+                    event=event,
+                    handled=handled,
+                    drop_on_backpressure=drop_on_backpressure,
+                )
             )
-        )
+        except BaseException:
+            if handled.done() and not handled.cancelled():
+                handled.exception()
+            else:
+                handled.cancel()
+            raise
         caller_cancelled = False
         while True:
             try:
@@ -351,7 +399,7 @@ class AsyncioEventDispatcher:
             self._queue_not_full.notify_all()
         return len(dropped_events)
 
-    async def _enqueue(self, queued_event: QueuedEvent) -> None:
+    async def _enqueue(self, queued_event: QueuedEvent) -> bool:
         """
         Queue one event for background delivery under backpressure rules.
 
@@ -361,10 +409,11 @@ class AsyncioEventDispatcher:
         event = queued_event.event
         while True:
             async with self._queue_not_full:
+                self._raise_if_worker_failed()
                 if not self._accepting_background_events():
                     self._record_stop_phase_drop(event)
                     drop_queued_event(queued_event, reason="dropped because dispatcher stopped")
-                    return
+                    return False
                 if len(self._queue) < self._delivery.max_pending_events:
                     self._queue.append(queued_event)
                     self._enqueued_total += 1
@@ -390,7 +439,7 @@ class AsyncioEventDispatcher:
                         self._dropped_backpressure_newest_total += 1
                         self._warn_backpressure_drop(policy=EventBackpressurePolicy.DROP_NEWEST)
                         drop_queued_event(queued_event, reason="dropped by backpressure")
-                        return
+                        return False
                     dropped_event = self._queue[droppable_index]
                     del self._queue[droppable_index]
                     drop_queued_event(dropped_event, reason="dropped by backpressure")
@@ -406,10 +455,11 @@ class AsyncioEventDispatcher:
                 self._dropped_backpressure_newest_total += 1
                 self._warn_backpressure_drop(policy=policy)
                 drop_queued_event(queued_event, reason="dropped by backpressure")
-                return
+                return False
 
         async with self._queue_not_empty:
             self._queue_not_empty.notify()
+        return True
 
     def _record_stop_phase_drop(self, event: NetworkEvent) -> None:
         """Track and rate-limit warnings for emits ignored during shutdown."""
@@ -682,9 +732,10 @@ class AsyncioEventDispatcher:
         """Drain the background queue until shutdown begins and queued work is exhausted."""
         current_task = asyncio.current_task()
         termination_error: BaseException | None = None
+        queued_event: QueuedEvent | None = None
         try:
             while True:
-                queued_event: QueuedEvent | None = None
+                queued_event = None
                 async with self._queue_not_empty:
                     while not self._queue and not self._stopping:
                         await self._queue_not_empty.wait()
@@ -695,22 +746,27 @@ class AsyncioEventDispatcher:
                 async with self._queue_not_full:
                     self._queue_not_full.notify()
                 if queued_event is not None:
-                    try:
-                        await self._emit_now(queued_event.event)
-                    except BaseException as delivery_error:
-                        termination_error = delivery_error
-                        fail_queued_event(queued_event, delivery_error)
-                        raise
-                    else:
-                        complete_queued_event(queued_event)
+                    await self._emit_now(queued_event.event)
+                    complete_queued_event(queued_event)
+        except BaseException as error:
+            termination_error = error
+            if not isinstance(error, asyncio.CancelledError):
+                self._worker_error = error
+            if queued_event is not None:
+                fail_queued_event(queued_event, error)
+            raise
         finally:
             if self._queue:
                 pending_error = termination_error or asyncio.CancelledError()
                 for queued_event in self._queue:
                     fail_queued_event(queued_event, pending_error)
                 self._queue.clear()
-            if self._worker_task is current_task:
-                self._worker_task = None
+            try:
+                async with self._queue_not_full:
+                    self._queue_not_full.notify_all()
+            finally:
+                if self._worker_task is current_task:
+                    self._worker_task = None
 
     async def _emit_now(self, event: NetworkEvent) -> None:
         """Deliver one event to the handler and route failures through policy handling.

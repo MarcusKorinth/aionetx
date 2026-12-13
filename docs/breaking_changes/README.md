@@ -1,5 +1,7 @@
 # Breaking Changes Log
 
+- [Dispatcher worker failure](2026-12-13_dispatcher_worker_failure.md)
+
 This directory records compatibility notes for user-visible changes that affect
 supported upgrade paths between published versions.
 
