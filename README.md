@@ -42,6 +42,7 @@ Protocol framing, parsing, and business logic remain in your application.
 - [Recommended entry path (start here)](#recommended-entry-path-start-here)
 - [Core concepts](#core-concepts)
   - [Transport roles and capability matrix](#transport-roles-and-capability-matrix)
+  - [Send buffer ownership](#send-buffer-ownership)
   - [Lifecycle model](#lifecycle-model)
   - [Unified event integration](#unified-event-integration)
   - [Event delivery and backpressure](#event-delivery-and-backpressure)
@@ -273,6 +274,21 @@ The API remains intentionally evolvable while the transport boundary is still be
 | UDP sender | No managed lifecycle stream | No connection metadata stream | N/A | N/A | Yes (`send`) |
 
 `UdpSenderProtocol` is intentionally asymmetric: it is a lightweight datagram sender, not a managed event-emitting transport.
+
+### Send buffer ownership
+
+TCP and UDP send methods accept `bytes`, `bytearray`, and `memoryview`, including
+non-contiguous views. They prepare immutable payload data before writing or
+awaiting UDP target resolution. Reusing a mutable input after return cannot
+change the accepted payload; TCP preserves this guarantee after a drain timeout
+or cancellation too.
+
+Exact `bytes` and full, C-contiguous views over exact `bytes` can reuse the
+immutable backing object. Other inputs are copied, including readonly views
+over mutable storage. Partial views are copied so a small queued write does not
+retain a larger backing object. Releasing the caller's view cannot invalidate
+an accepted payload. The [send benchmark](bench/README.md#tcp-and-udp-send-baseline)
+measures these paths without defining a throughput guarantee.
 
 ### Lifecycle model
 
