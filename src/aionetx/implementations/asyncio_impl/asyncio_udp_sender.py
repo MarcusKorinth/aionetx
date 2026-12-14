@@ -14,6 +14,7 @@ import socket
 from types import TracebackType
 
 from aionetx.api.bytes_like import BytesLike
+from aionetx.implementations.asyncio_impl._send_payload import snapshot_send_payload
 from aionetx.api.udp import (
     UdpInvalidTargetError,
     UdpSenderProtocol,
@@ -136,7 +137,7 @@ class AsyncioUdpSender(UdpSenderProtocol):
             error_type=UdpInvalidTargetError,
         )
 
-        payload = bytes(data)
+        payload = snapshot_send_payload(data)
         target = await self._resolve_target(target_host, target_port)
         if self._closed:
             raise UdpSenderStoppedError("UDP sender is stopped.")

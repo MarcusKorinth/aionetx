@@ -165,6 +165,21 @@ Event delivery is explicit, bounded, and configurable.
 
 Policies are transport settings concerns, not hidden runtime heuristics.
 
+### Send payload ownership
+
+TCP prepares immutable payload data before writing; UDP does so before target
+resolution or socket I/O can suspend the caller. Caller buffer reuse or
+memoryview release cannot change an accepted payload, including queued TCP
+writes after drain timeout or cancellation.
+
+Full C-contiguous views over exact `bytes` can reuse that immutable object.
+Mutable exporters, readonly views over mutable storage, subclasses with custom
+conversion, partial views, and non-contiguous views retain snapshot conversion.
+Copying partial views avoids retaining unrelated backing storage for a queued
+slice. This adds no buffer, retry policy, or background task. The local
+[send benchmark](../bench/README.md#tcp-and-udp-send-baseline) measures allocation
+and loopback behavior separately.
+
 ## 5) Reconnect strategy
 
 Reconnect is explicit and configurable.

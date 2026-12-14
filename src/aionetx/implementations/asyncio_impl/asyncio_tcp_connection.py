@@ -9,6 +9,7 @@ from typing import Awaitable, Callable, cast
 
 from aionetx.api._validation import require_optional_positive_finite_number
 from aionetx.api.bytes_like import BytesLike
+from aionetx.implementations.asyncio_impl._send_payload import snapshot_send_payload
 from aionetx.api.bytes_received_event import BytesReceivedEvent
 from aionetx.api.errors import ConnectionClosedError
 from aionetx.api.connection_events import ConnectionClosedEvent, ConnectionOpenedEvent
@@ -202,7 +203,7 @@ class AsyncioTcpConnection(ConnectionProtocol):
             raise ConnectionClosedError(f"Connection '{self._connection_id}' is not connected.")
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError("send expects bytes-like data.")
-        self._writer.write(bytes(data))
+        self._writer.write(snapshot_send_payload(data))
         if self._send_timeout_seconds is None:
             await self._writer.drain()
             return

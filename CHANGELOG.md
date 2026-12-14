@@ -6,11 +6,16 @@ All notable user-visible changes to `aionetx` are documented in this file.
 
 ### Added
 
+- A local TCP/UDP send benchmark with validated loopback delivery and separate
+  call-cost/allocation measurements across bytes-like payload shapes.
 - `DispatcherRuntimeStats.worker_failed` reports background worker failure for
   the current dispatcher run.
 
 ### Changed
 
+- TCP and UDP sends reuse full contiguous views over exact `bytes` without a
+  payload copy. Mutable, partial, strided, and custom-conversion inputs retain
+  their snapshot behavior and accepted payload shapes.
 - Public settings dataclasses now require keyword arguments. See the
   [settings migration note](docs/breaking_changes/2026-12-13_keyword_only_settings.md)
   for positional constructor and class-pattern changes.
